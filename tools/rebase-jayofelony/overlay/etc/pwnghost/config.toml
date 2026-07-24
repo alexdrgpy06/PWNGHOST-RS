@@ -22,12 +22,16 @@ enabled = true
 size = "10M"
 
 [personality]
-bored_num_epochs = 50
-sad_num_epochs = 100
+# Match real pwnagotchi's defaults.toml (crates/config/src/defaults.toml,
+# docs/parity/RUNTIME_PARITY_FIXES.md "fix 4"). Keep in sync with the
+# compiled defaults -- the device reads this shipped config, so stale values
+# here re-introduce the AP-fixation + too-slow-mood bugs on hardware.
+bored_num_epochs = 15
+sad_num_epochs = 25
 angry_num_epochs = 200
 lonely_num_epochs = 150
-bond_encounters_factor = 1.0
-max_interactions = 10
+bond_encounters_factor = 20000
+max_interactions = 3
 throttle = 30
 reward_handshake = 100
 reward_new_ap = 10
