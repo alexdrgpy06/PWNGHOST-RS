@@ -221,6 +221,31 @@ async fn main() -> anyhow::Result<()> {
     if let Some(iface) = args.interface {
         config.main.iface = iface;
     }
+    // Environment overrides for the bettercap connection. Lets a containerized
+    // deploy (and the `tools/parity` simulation harness) point the daemon at a
+    // bettercap on another host without editing config.toml -- the parity
+    // docker-compose sets BETTERCAP_HOSTNAME/BETTERCAP_PORT expecting exactly
+    // this, so without it the harness could never actually reach the mock.
+    if let Ok(h) = std::env::var("BETTERCAP_HOSTNAME") {
+        if !h.is_empty() {
+            config.bettercap.hostname = h;
+        }
+    }
+    if let Ok(p) = std::env::var("BETTERCAP_PORT") {
+        if let Ok(p) = p.parse::<u16>() {
+            config.bettercap.port = p;
+        }
+    }
+    if let Ok(u) = std::env::var("BETTERCAP_USERNAME") {
+        if !u.is_empty() {
+            config.bettercap.username = u;
+        }
+    }
+    if let Ok(pw) = std::env::var("BETTERCAP_PASSWORD") {
+        if !pw.is_empty() {
+            config.bettercap.password = pw;
+        }
+    }
     let manual = args.manual;
 
     // Non-rotating (exact filename, no date suffix) so this matches the

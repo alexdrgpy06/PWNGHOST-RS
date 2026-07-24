@@ -43,10 +43,12 @@ services:
       - tmpfs_staging:/var/tmp/pwnghost
 
 volumes:
+  # A plain named volume (NOT a tmpfs one): tmpfs-backed named volumes are not
+  # shared between containers, so the mock's synthetic handshake pcaps would
+  # never reach the pwnghost daemon's capture scanner. The real device uses a
+  # tmpfs mount for SD-card longevity, but the parity harness needs the mock
+  # and the daemon to see the same staging directory to test capture end-to-end.
   tmpfs_staging:
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
   tmpfs_tmp:
     driver_opts:
       type: tmpfs

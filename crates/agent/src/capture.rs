@@ -153,9 +153,9 @@ impl CaptureManager {
         let final_pcapng = self.final_dir.join(format!("{}.pcapng", base_name));
         let final_hashcat = self.final_dir.join(format!("{}.22000", base_name));
 
-        fs::rename(pcapng_path, &final_pcapng).await?;
+        move_across_fs(pcapng_path, &final_pcapng).await?;
         if fs::metadata(hashcat_path).await.is_ok() {
-            fs::rename(hashcat_path, &final_hashcat).await?;
+            move_across_fs(hashcat_path, &final_hashcat).await?;
         }
 
         info!("Moved capture to final: {:?}", final_pcapng);
@@ -212,6 +212,32 @@ impl CaptureManager {
         }
 
         Ok(removed)
+    }
+}
+
+/// Move a file, falling back to copy+delete when `rename(2)` fails with a
+/// cross-device error (`EXDEV`, errno 18).
+///
+/// This is the exact case the capture pipeline hits on real hardware: the
+/// staging dir lives on a **zram-backed** filesystem (`/var/tmp/pwnghost`,
+/// mounted by `zram-data.service` -- compressed RAM, for SD-card longevity)
+/// while the final handshakes dir (`/etc/pwnghost/handshakes`) lives on the
+/// SD card -- two different filesystems. A plain `fs::rename` there returns
+/// `Invalid cross-device link (os error 18)`, which previously made every
+/// captured handshake fail to persist (it was scanned, validated, then lost).
+/// The container parity harness reproduces the same boundary (named volume ->
+/// overlay fs). Mirrors coreutils `mv`'s cross-device behavior.
+async fn move_across_fs(from: &Path, to: &Path) -> Result<()> {
+    match fs::rename(from, to).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(18) => {
+            // EXDEV: copy then remove the source, so the move still succeeds
+            // across the tmpfs -> SD-card boundary.
+            fs::copy(from, to).await?;
+            fs::remove_file(from).await?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -332,5 +358,23 @@ mod tests {
         assert!(!pcapng.exists());
         assert!(final_pcapng.with_extension("22000").exists());
         assert!(final_pcapng.to_string_lossy().contains("aabbccddeeff"));
+    }
+
+    #[tokio::test]
+    async fn test_move_across_fs_same_filesystem() {
+        // Same-fs move takes the fast `rename` path; the EXDEV copy+delete
+        // fallback (errno 18) can't be forced portably in a unit test -- it's
+        // covered end-to-end by the container parity harness, where staging and
+        // final live on different mounts. This locks the success contract:
+        // source gone, destination present with identical bytes.
+        let tmp = TempDir::new().unwrap();
+        let from = tmp.path().join("src.pcapng");
+        let to = tmp.path().join("dst.pcapng");
+        fs::write(&from, b"pcap-bytes").await.unwrap();
+
+        move_across_fs(&from, &to).await.unwrap();
+
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).await.unwrap(), b"pcap-bytes");
     }
 }

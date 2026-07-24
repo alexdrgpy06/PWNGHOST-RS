@@ -130,6 +130,39 @@ overstate gaps, same as the fabricated `/api/status` finding):
 
 `cargo test --workspace`: **208 passing, 0 failing.**
 
+## Session 3 — cross-device capture bug + green pre-flash gate
+
+The pre-flash harness (`tools/parity/e2e_test.py`, mock bettercap + real daemon,
+no hardware) drove out a **new HIGH-severity runtime bug** that no unit test could
+have caught — the previous handoff misattributed the failing capture check to a
+directory-path mismatch, but the pcaps were landing in the scanned dir all along:
+
+- **[BUG · HIGH] Captured handshakes silently lost to a cross-device rename.**
+  `CaptureManager::move_to_final` used `fs::rename` to move a validated capture
+  from the **staging** dir to the **final** handshakes dir. On real hardware the
+  staging dir is a **zram-backed** filesystem (`/var/tmp/pwnghost`, mounted by
+  `zram-data.service` — compressed RAM, for SD-card longevity) while the final dir
+  (`/etc/pwnghost/handshakes`) is on the SD card — two different filesystems, so
+  `rename(2)` returns `EXDEV` (`Invalid cross-device link, os error 18`). Every
+  handshake was scanned, validated, then **failed to persist** and was effectively
+  discarded (`Capture processing failed: Invalid cross-device link`). The container
+  harness reproduces the exact boundary (named volume → overlay fs) and showed this
+  in the daemon logs. **Fix:** `move_across_fs` helper — try `rename`, and on
+  `EXDEV` fall back to copy + delete (coreutils `mv` behavior). Applied to both the
+  `.pcapng` and the `.22000` sidecar. — `crates/agent/src/capture.rs`
+  (`move_across_fs`, test `test_move_across_fs_same_filesystem`). Audited the other
+  four `fs::rename` sites (`config`, `identity`, `fw-patcher`) — all are
+  atomic-write-in-same-dir, so no sibling EXDEV risk.
+- **[HARNESS] e2e early-exit fired before mood variety was observed.** Once capture
+  finally succeeded fast, the `break` in the observe loop tripped on the first
+  handshake, before the AP timeline advanced enough to change mood/status — failing
+  `mood_changed` purely from stopping too soon. Now the early-exit requires *all*
+  five assertions (including mood change) before breaking. — `tools/parity/e2e_test.py`.
+
+**Pre-flash e2e gate: 5/5 PASS** — bootstrap → perceive APs → emit attacks →
+capture handshake end-to-end → mood/status change, all green with zero hardware.
+`cargo test --workspace`: **220 passing, 0 failing.**
+
 ## Still open
 
 - **Hardware confirmation.** On the Pi, run the commands in `HARDWARE_BOOT_AUDIT.md`

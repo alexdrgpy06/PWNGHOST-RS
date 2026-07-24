@@ -135,31 +135,45 @@ async def handle_get_session_wifi(request):
 async def handle_post_session(request):
     try:
         data = await request.json()
-        cmd = data.get("cmd", "")
+        raw_cmd = data.get("cmd", "")
     except Exception:
-        cmd = await request.text()
-    
-    state.commands_history.append(cmd)
-    print(f"[MOCK] REST Command: {cmd}")
+        raw_cmd = await request.text()
 
-    if "wifi.recon.channel" in cmd:
-        try:
+    state.commands_history.append(raw_cmd)
+    print(f"[MOCK] REST Command: {raw_cmd}")
+
+    # bettercap accepts several ';'-separated commands in a single request, and
+    # PWNGHOST-RS's bootstrap sends exactly that (`set wifi.handshakes.file ...;
+    # set wifi.handshakes.aggregate false; ...; wifi.recon on`). Process each
+    # sub-command independently -- otherwise a token like the handshakes path
+    # picks up the trailing ';' and the output dir is wrong.
+    for cmd in raw_cmd.split(";"):
+        cmd = cmd.strip()
+        if not cmd:
+            continue
+        if "wifi.recon.channel" in cmd:
+            try:
+                state.channel = int(cmd.split()[-1])
+            except Exception:
+                pass
+        elif "wifi.deauth" in cmd:
+            state.deauth_count += 1
+            mac = cmd.split()[-1] if len(cmd.split()) > 1 else "AA:BB:CC:11:22:33"
+            target_file = os.path.join(state.handshakes_dir, f"mock_deauth_{int(time.time())}.pcapng")
+            generate_synthetic_pcapng(target_file)
+            asyncio.create_task(state.broadcast_event("wifi.client.handshake", {"AP": mac, "File": target_file}))
+        elif "wifi.assoc" in cmd:
+            state.assoc_count += 1
+        elif "set wifi.handshakes.file" in cmd:
             parts = cmd.split()
-            state.channel = int(parts[-1])
-        except Exception:
-            pass
-    elif "wifi.deauth" in cmd:
-        state.deauth_count += 1
-        mac = cmd.split()[-1] if len(cmd.split()) > 1 else "AA:BB:CC:11:22:33"
-        target_file = os.path.join(state.handshakes_dir, f"mock_deauth_{int(time.time())}.pcapng")
-        generate_synthetic_pcapng(target_file)
-        asyncio.create_task(state.broadcast_event("wifi.client.handshake", {"AP": mac, "File": target_file}))
-    elif "wifi.assoc" in cmd:
-        state.assoc_count += 1
-    elif "set wifi.handshakes.file" in cmd:
-        parts = cmd.split()
-        if len(parts) >= 3:
-            state.handshakes_dir = os.path.dirname(parts[2]) or parts[2]
+            if len(parts) >= 3:
+                # PWNGHOST-RS passes a DIRECTORY it then scans (its capture
+                # staging_dir) and points bettercap's handshakes.file at it.
+                # Treat the argument as that output directory so synthetic pcaps
+                # land exactly where the daemon's scanner looks. rstrip(';') is
+                # belt-and-suspenders in case the split above ever changes.
+                state.handshakes_dir = parts[2].strip().rstrip(";")
+                os.makedirs(state.handshakes_dir, exist_ok=True)
 
     return web.json_response({"success": True, "msg": "ok"})
 
