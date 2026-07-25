@@ -151,23 +151,33 @@ docker rm extract
 cd tools/rebase-jayofelony
 docker build -t pwnghost-rebase-jayofelony .
 
-# One run per board -- both share the same base image download/cache.
+# One run per BOARD/BASE_VERSION -- runs share the base-image download/cache.
 # Run sequentially, not in parallel (see resource-limits note above).
+# BASE_VERSION defaults to 2.8.9 (32-bit bullseye) and is baked into the
+# output filename. Pass BASE_VERSION=bullseye64 for the 64-bit Pi Zero 2W image.
+# On Windows/git-bash prefix with MSYS_NO_PATHCONV=1 and use a Windows-style
+# path for the mount (e.g. -v "C:\path\to\rebase-jayofelony:/work") so the
+# bind mount isn't mangled.
 docker run --rm --privileged \
   --memory=6g --memory-swap=6g --cpus=4 \
-  -e BOARD=pi-zero-w \
+  -e BOARD=pi-zero-2w -e BASE_VERSION=2.8.9 \
   -v "$(pwd):/work" \
   pwnghost-rebase-jayofelony bash build.sh
 
+# 64-bit (bullseye64) base: use --memory=8g. Its larger decompressed image
+# hits page-cache pressure at 6g that intermittently glitches the bind-mount
+# read into xz ("Compressed data is corrupt") even though the base .img.xz is
+# intact -- 8g gives enough headroom. memory-swap=8g still OOM-kills cleanly
+# on a true overrun rather than thrashing the host.
 docker run --rm --privileged \
-  --memory=6g --memory-swap=6g --cpus=4 \
-  -e BOARD=pi-zero-2w \
+  --memory=8g --memory-swap=8g --cpus=4 \
+  -e BOARD=pi-zero-2w -e BASE_VERSION=bullseye64 \
   -v "$(pwd):/work" \
   pwnghost-rebase-jayofelony bash build.sh
 ```
 
-Output: `pwnghost-rs-rebased-pi-zero-w.img.xz` /
-`pwnghost-rs-rebased-pi-zero-2w.img.xz`.
+Output: `pwnghost-rs-rebased-pi-zero-2w-2.8.9.img.xz` (32-bit bullseye) /
+`pwnghost-rs-rebased-pi-zero-2w-bullseye64.img.xz` (64-bit bullseye).
 
 ## Reliability (no SD-card-corrupting crashes)
 
