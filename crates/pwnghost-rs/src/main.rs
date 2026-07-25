@@ -192,12 +192,36 @@ fn closest_peer_face_and_line(peers: &[pwncore::Peer]) -> Option<(String, String
 /// the real mood face cached from the last epoch tick) because they carry
 /// meaning the scan animation must not paint over.
 fn animated_face(
-    _mood: pwncore::Mood,
+    mood: pwncore::Mood,
     base_face: &'static str,
-    _tick: u64,
-    _good_mood: bool,
+    tick: u64,
+    good_mood: bool,
 ) -> &'static str {
-    base_face
+    use pwncore::Mood;
+    // Only the passive "looking around" recon moods animate; genuine event
+    // moods (a capture, Sad/Angry/Bored/Lonely, uploading, a friend greeting,
+    // sleeping) carry meaning and are shown unchanged as `base_face` (the real
+    // mood face cached from the last epoch tick) so the scan animation doesn't
+    // paint over them.
+    match mood {
+        Mood::LookR | Mood::LookL | Mood::LookRHappy | Mood::LookLHappy | Mood::Awake => {
+            // Alternate gaze direction every display tick, exactly like real
+            // pwnagotchi's `ui/view.py` `wait()` loop (LOOK_R <-> LOOK_L, using
+            // the happy gaze variants when in a good mood). This is most of
+            // what makes the idle screen feel alive at fps=1. `face_variants()[0]`
+            // (not `face()`) gives a stable two-frame alternation instead of a
+            // random flicker among a mood's multiple variants.
+            let gaze = if tick % 2 == 0 {
+                if good_mood { Mood::LookRHappy } else { Mood::LookR }
+            } else if good_mood {
+                Mood::LookLHappy
+            } else {
+                Mood::LookL
+            };
+            gaze.face_variants()[0]
+        }
+        _ => base_face,
+    }
 }
 
 fn check_internet() -> bool {
@@ -644,6 +668,14 @@ async fn main() -> anyhow::Result<()> {
         level: u32,
         xp: u32,
         friend: Option<(String, String)>,
+        // The animated gaze face. Included so the per-second LOOK_R/LOOK_L
+        // alternation (see `animated_face`) actually marks the frame dirty and
+        // pushes a partial refresh every tick -- matching real pwnagotchi's
+        // fps=1 "alive" idle screen. Without this the gaze would animate in the
+        // rendered frame but the physical e-ink would only update every 30
+        // ticks (the forced-refresh fallback), which read as a static, ghosting
+        // panel on real hardware.
+        face: String,
     }
     let mut last_display = DisplaySnap::default();
     let mut display_force = 0u32;
@@ -1166,6 +1198,7 @@ async fn main() -> anyhow::Result<()> {
                         friend: friend
                             .as_ref()
                             .map(|(f, l)| (f.clone(), l.clone())),
+                        face: face.to_string(),
                     };
                     let dirty = snap != last_display || display_force >= 30;
                     if dirty {
