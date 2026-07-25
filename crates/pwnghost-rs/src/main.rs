@@ -220,6 +220,25 @@ fn animated_face(
             };
             gaze.face_variants()[0]
         }
+        // Sleep "breathing": upstream animates the dozing face too. Cycle
+        // through Sleep's dozing variants slowly (~4s/frame) so it looks
+        // alive at rest without hammering the panel all night.
+        Mood::Sleep => {
+            let v = Mood::Sleep.face_variants();
+            v[((tick / 4) as usize) % v.len()]
+        }
+        // Upload "blinking": cycle the 1__0 / 1__1 / 0__1 faces each tick
+        // while a handshake upload is in flight, matching upstream's blinking
+        // upload animation.
+        Mood::Upload => {
+            let v = Mood::Upload.face_variants();
+            v[(tick as usize) % v.len()]
+        }
+        // Every genuine event/mood face (Intense while attacking, Happy/
+        // Excited/Grateful on a capture, Bored/Sad/Lonely/Angry when starved,
+        // Motivated/Friend with peers) is shown unchanged -- it carries meaning
+        // and, like upstream, is a single (randomly chosen) face held until the
+        // state changes, not a per-tick animation.
         _ => base_face,
     }
 }
