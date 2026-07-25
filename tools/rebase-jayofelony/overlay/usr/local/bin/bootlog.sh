@@ -29,6 +29,21 @@ echo "--- SSH ---"
 systemctl status ssh 2>/dev/null || systemctl status sshd 2>/dev/null
 echo "--- USB gadget (rpi-usb-gadget, this base image's own mechanism -- not our own usb-gadget-setup.service) ---"
 systemctl status rpi-usb-gadget 2>/dev/null || systemctl status usb-gadget 2>/dev/null || echo "no rpi-usb-gadget/usb-gadget unit found"
+echo "--- USB gadget details (why COM4/unknown-device instead of usb0 network) ---"
+echo "kernel cmdline (should carry dwc2 + a gadget module):"
+cat /proc/cmdline
+echo "loaded gadget modules:"
+lsmod | grep -E 'dwc2|g_ether|g_serial|g_cdc|g_multi|libcomposite|usb_f_|u_ether' || echo "  (none of the expected gadget modules are loaded)"
+echo "modules-load configuration:"
+grep -Rss . /etc/modules-load.d/ /etc/modules 2>/dev/null | grep -iE 'dwc2|g_ether|g_serial|g_cdc|g_multi|libcomposite' || echo "  (no dwc2/g_* entries in modules-load.d or /etc/modules)"
+echo "gadget net interface:"
+ls -l /sys/class/net/ | grep -i usb || echo "  (no usbN interface -- the network gadget did not come up)"
+echo "configfs usb_gadget (composite/libcomposite path, if used):"
+ls -R /sys/kernel/config/usb_gadget/ 2>/dev/null || echo "  (no configfs gadget)"
+echo "serial gadget tty (the COM4 the host sees, if a serial function is bound):"
+ls -l /dev/ttyGS* 2>/dev/null || echo "  (no /dev/ttyGS* serial gadget)"
+echo "gadget-related kernel messages:"
+dmesg 2>/dev/null | grep -iE 'dwc2|gadget|g_ether|rndis|cdc|ecm|ncm|configfs' | tail -30 || echo "  (dmesg unavailable)"
 echo "--- Network ---"
 ip addr
 nmcli -f DEVICE,TYPE,STATE,CONNECTION device 2>/dev/null
