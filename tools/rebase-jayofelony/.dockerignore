@@ -1,0 +1,16 @@
+# The surgery Dockerfile (./Dockerfile) has no COPY/ADD -- build.sh, overlay/,
+# and artifacts/ are bind-mounted into /work at `docker run` time, not baked
+# into the image. So nothing here needs to enter the build context; excluding
+# the multi-GB base/output images and stale work dirs keeps `docker build`
+# from transferring ~13GB of irrelevant context.
+*.img
+*.img.xz
+work/
+work2/
+work3/
+mnt-boot/
+mnt-root/
+artifacts/
+base.img
+.build.lock
+*.png

@@ -136,8 +136,13 @@ ceiling gets OOM-killed with a clear error instead of thrashing.
 each is sized to fit inside the VM alone, not two at once.
 
 ```bash
-# From the repo root, produce artifacts/{arm-unknown-linux-gnueabihf,armv7-unknown-linux-gnueabihf}/{pwnghost-rs,wlan_keepalive}
-docker build --memory=6g --memory-swap=6g --cpus=4 \
+# From the repo root, produce artifacts/{arm-unknown-linux-gnueabihf,armv7-unknown-linux-gnueabihf,aarch64-unknown-linux-gnu}/{pwnghost-rs,wlan_keepalive}
+# NOTE: no --memory/--cpus here -- the default buildx ("desktop-linux")
+# builder rejects those as `docker build` flags ("unknown flag: --cpus").
+# Peak build RSS is instead capped inside the Dockerfile via
+# CARGO_BUILD_JOBS=2; the --memory/--cpus caps below apply to the
+# privileged `docker run` surgery steps, which do accept them.
+docker build \
   -t pwnghost-crosscompile-bullseye -f tools/rebase-jayofelony/Dockerfile.crosscompile .
 docker create --name extract pwnghost-crosscompile-bullseye
 docker cp extract:/workspace/artifacts ./tools/rebase-jayofelony/artifacts
