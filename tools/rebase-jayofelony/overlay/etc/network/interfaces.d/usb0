@@ -1,8 +1,8 @@
-# Static address for the usb0 gadget link (g_ether/RNDIS, loaded via the base
-# image's cmdline modules-load=dwc2,g_ether). allow-hotplug so ifupdown brings
-# it up whenever the gadget appears, regardless of boot ordering. The host is
-# leased 10.0.0.1 by dnsmasq (../../dnsmasq.d/usb0.conf); reach the device at
-# 10.0.0.2 -- ssh pi@10.0.0.2, web UI http://10.0.0.2:8080.
+# Static address for the usb0 gadget link (CDC-NCM, built by
+# /usr/local/bin/pwnghost-usb-gadget.sh). allow-hotplug so ifupdown brings it up
+# whenever the gadget appears, regardless of boot ordering. The host is leased
+# 10.0.0.1 by dnsmasq (../../dnsmasq.d/usb0.conf); reach the device at 10.0.0.2
+# -- ssh pi@10.0.0.2, web UI http://10.0.0.2:8080.
 allow-hotplug usb0
 iface usb0 inet static
     address 10.0.0.2

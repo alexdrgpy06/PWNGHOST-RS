@@ -314,8 +314,9 @@ pub struct DisplayDriver {
 /// Partial refreshes never drive black->white pixels back to white on this
 /// panel (its 0x26 baseline stays blank -- see `epd_v4`), so ghost ink builds
 /// up under continuous animation; a periodic full refresh clears it. At the
-/// ~1s display tick this is roughly once a minute.
-const FULL_REFRESH_EVERY: u32 = 60;
+/// ~1s display tick this is roughly every 40s -- a compromise between clearing
+/// the animated-gaze ghost promptly and not flashing the panel too often.
+const FULL_REFRESH_EVERY: u32 = 40;
 
 impl DisplayDriver {
     pub fn new(config: &DisplayConfig) -> Result<Self> {
