@@ -257,15 +257,12 @@ where
         self.turn_on_display(spi, delay)
     }
 
-    /// `EPD.displayPartial()`, plus one deliberate improvement over the
-    /// reference: after activating the partial refresh it rewrites the `0x26`
-    /// "old" RAM with the just-displayed frame (see the inline comment below),
-    /// so the next refresh is a correct old->new differential instead of
-    /// comparing forever against the once-seeded blank baseline. Without this
-    /// the panel ghosts heavily under continuous (fps=1) face animation on real
-    /// hardware. Every real frame this project renders goes through this one
-    /// function, matching the reference's `render()` always calling
-    /// `displayPartial()` unconditionally, with no periodic full-refresh cycle.
+    /// `EPD.displayPartial()` exactly -- writes the new frame to `0x24` and
+    /// activates a partial refresh, matching the reference's `render()` calling
+    /// `displayPartial()` unconditionally. Ghosting from the once-seeded blank
+    /// `0x26` baseline is cleared by a periodic full refresh in
+    /// `DisplayDriver::update` (a rewriting-0x26 differential was tried but
+    /// broke refresh on real hardware, so this stays a byte-for-byte port).
     pub(crate) fn display_partial<SPI: SpiDevice, DELAY: DelayNs>(
         &mut self,
         spi: &mut SPI,
@@ -297,34 +294,9 @@ where
         self.set_window(spi, 0, 0, WIDTH - 1, HEIGHT - 1)?;
         self.set_cursor(spi, 0, 0)?;
 
-        self.send_command(spi, 0x24)?; // WRITE_RAM (new frame)
+        self.send_command(spi, 0x24)?; // WRITE_RAM
         self.send_data_slice(spi, image)?;
-        self.turn_on_display_part(spi, delay)?;
-
-        // Keep the panel's "old" RAM (0x26) in sync with what is now on screen.
-        //
-        // The reference driver seeds 0x26 once (a blank frame, in
-        // `display_part_base_image`) and never rewrites it, so every partial
-        // refresh computes its transitions against a permanently-blank baseline.
-        // On real hardware that means a pixel that was black and is now white
-        // (old=white per the stale baseline, new=white) gets NO transition and
-        // stays physically black -- accumulating ghost ink, badly visible once
-        // the face animates (gaze shift / mood change leaves the previous eyes
-        // behind). Confirmed on hardware: continuous fps=1 animation ghosted
-        // heavily with the reference's leave-0x26-blank behavior.
-        //
-        // Writing the just-displayed frame into 0x26 now makes the NEXT partial
-        // refresh a correct old->new differential, which drives those
-        // black->white pixels back to white and clears the ghost. The quick
-        // reset pulse at the top of this function does not clear controller RAM
-        // (the reference relies on that too -- its once-seeded baseline
-        // survives every subsequent partial's reset), so this write persists to
-        // the next call. `set_cursor` rewinds the RAM address counter, which the
-        // preceding 0x24 write advanced to the end of the buffer.
-        self.set_cursor(spi, 0, 0)?;
-        self.send_command(spi, 0x26)?; // WRITE_RAM (old/baseline for next diff)
-        self.send_data_slice(spi, image)?;
-        Ok(())
+        self.turn_on_display_part(spi, delay)
     }
 
     /// `EPD.Clear()` exactly.

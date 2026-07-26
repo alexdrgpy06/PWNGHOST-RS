@@ -305,7 +305,17 @@ pub struct DisplayDriver {
     initialized: bool,
     backend: Backend,
     has_refreshed_once: bool,
+    /// Partial refreshes since the last full refresh. Drives the periodic
+    /// full refresh that clears accumulated e-ink ghosting (see `update`).
+    partials_since_full: u32,
 }
+
+/// Do a full (ghost-clearing) refresh every this many partial refreshes.
+/// Partial refreshes never drive black->white pixels back to white on this
+/// panel (its 0x26 baseline stays blank -- see `epd_v4`), so ghost ink builds
+/// up under continuous animation; a periodic full refresh clears it. At the
+/// ~1s display tick this is roughly once a minute.
+const FULL_REFRESH_EVERY: u32 = 60;
 
 impl DisplayDriver {
     pub fn new(config: &DisplayConfig) -> Result<Self> {
@@ -318,6 +328,7 @@ impl DisplayDriver {
                 last_frame: vec![0; bytes],
             }),
             has_refreshed_once: false,
+            partials_since_full: 0,
         })
     }
 
@@ -358,21 +369,27 @@ impl DisplayDriver {
             anyhow::bail!("Display not initialized");
         }
 
-        // Force a full refresh on the very first update after init (the
-        // panel has no valid previous-frame baseline yet -- a caller-
-        // requested partial here renders incompletely on real hardware,
-        // confirmed the hard way). Real pwnagotchi's own EPD drivers
-        // (confirmed directly from a real device's
-        // ui/hw/waveshare2in13_V4.py) do exactly one full `Clear()` at
-        // init and then call `displayPartial()` unconditionally forever
-        // after -- no periodic forced-full cycle at all -- so an earlier
-        // revision's `FULL_REFRESH_EVERY`-style periodic full refresh was
-        // a self-inflicted behavior the original doesn't have, visible on
-        // real hardware as the panel appearing to "reset" every so often.
-        // Removed to match the reference exactly.
-        let force_full = !partial || !self.has_refreshed_once;
+        // Full refresh is forced in three cases:
+        //  * the caller explicitly asked for one (`!partial`);
+        //  * the very first update after init (no valid previous-frame
+        //    baseline yet -- a partial here renders incompletely on real
+        //    hardware, confirmed the hard way);
+        //  * periodically, every FULL_REFRESH_EVERY partials, to clear the
+        //    e-ink ghosting that partial refreshes leave behind (this panel's
+        //    0x26 baseline stays blank, so black->white pixels never get
+        //    driven back to white on a partial -- ghost ink accumulates under
+        //    continuous animation). This is the safe, well-worn way to clear
+        //    ghosting; an alternative that rewrote 0x26 mid-partial to make the
+        //    refresh a true differential broke refresh on real hardware, so we
+        //    use a periodic full refresh instead.
+        self.partials_since_full = self.partials_since_full.saturating_add(1);
+        let periodic_full = self.partials_since_full >= FULL_REFRESH_EVERY;
+        let force_full = !partial || !self.has_refreshed_once || periodic_full;
         let effective_partial = partial && !force_full;
         self.has_refreshed_once = true;
+        if force_full {
+            self.partials_since_full = 0;
+        }
 
         info!(
             "Flushing {} bytes to display (partial={}, requested_partial={})",
