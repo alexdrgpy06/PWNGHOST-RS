@@ -1,0 +1,11 @@
+# Static address for the USB-gadget network interface (CDC-NCM, see
+# /usr/local/bin/pwnghost-usb-gadget.sh). allow-hotplug so ifupdown configures
+# it whenever the gadget brings usb0 up, regardless of boot ordering. The host
+# side uses 10.0.0.1; reach the device at 10.0.0.2 (ssh pi@10.0.0.2, web UI at
+# http://10.0.0.2:8080). Harmless if this base image manages networking with
+# dhcpcd/networkd instead of ifupdown -- the file is simply unused then, and the
+# serial console (ttyGS0) still provides headless access either way.
+allow-hotplug usb0
+iface usb0 inet static
+    address 10.0.0.2
+    netmask 255.255.255.0

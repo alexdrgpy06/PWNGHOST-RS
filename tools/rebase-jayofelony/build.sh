@@ -427,6 +427,17 @@ rm -rf /var/lib/apt/lists/*
 log "Disabling dtoverlay=spi1-3cs (conflicts with e-ink RST on GPIO17)"
 sed -i 's/^dtoverlay=spi1-3cs/#dtoverlay=spi1-3cs/' "$BOOT_MNT/config.txt"
 
+# Replace the base image's RNDIS gadget with our Windows-11-friendly composite
+# (NCM + ACM serial console, see overlay/usr/local/bin/pwnghost-usb-gadget.sh).
+# The base cmdline loads g_ether at boot, which binds the single USB Device
+# Controller as RNDIS -- Windows 11 won't drive that (shows an unknown device /
+# stray COM port, never usb0), and while g_ether owns the UDC our libcomposite
+# gadget can't bind it. Drop g_ether from modules-load (keep dwc2) so
+# pwnghost-usb-gadget.service builds the composite gadget instead. Handles
+# g_ether in any position and tidies any leftover comma.
+log "Switching USB gadget from g_ether (RNDIS) to libcomposite NCM+ACM (Windows 11)"
+sed -i 's/,g_ether//g; s/g_ether,//g; s/g_ether//g' "$BOOT_MNT/cmdline.txt"
+
 # Modest overclock + matching over_voltage, user-requested. Per-board values
 # since Zero W (BCM2835, single-core ARM1176JZF-S) and Zero 2W (BCM2710A1,
 # quad-core Cortex-A53) have different stock clocks and safe headroom --
@@ -542,7 +553,8 @@ chmod 644 /etc/systemd/system/pwnghost-rs.service \
           /etc/systemd/system/buffer-cleaner.service \
           /etc/systemd/system/buffer-cleaner.timer \
           /etc/systemd/system/bootlog.service \
-          /etc/systemd/system/safe-shutdown.service
+          /etc/systemd/system/safe-shutdown.service \
+          /etc/systemd/system/pwnghost-usb-gadget.service
 chmod 644 /etc/modprobe.d/g_ether.conf 2>/dev/null || true
 # wifi-country.service (ported from the from-scratch pi-gen build overlay
 # -- see pi-gen/stage5/01-runtime-overlay -- never carried over here
@@ -570,6 +582,12 @@ systemctl enable zram-log.service zram-data.service rsync-zram.timer buffer-clea
 # bt_tether.lua (crates/lua) is what actually starts/stops it once a
 # phone is configured.
 systemctl enable bt-agent.service 2>/dev/null || true
+# Windows-11-friendly USB gadget + its serial-console login. The gadget service
+# builds the NCM+ACM composite at boot (replacing g_ether, removed from cmdline
+# above); serial-getty@ttyGS0 is the guaranteed headless login over the ACM
+# serial line (Windows COM port) even if NCM networking never comes up.
+systemctl enable pwnghost-usb-gadget.service 2>/dev/null || true
+systemctl enable serial-getty@ttyGS0.service 2>/dev/null || true
 '; then
         break
     fi
