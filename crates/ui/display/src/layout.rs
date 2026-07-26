@@ -256,7 +256,7 @@ impl LayoutEngine {
             &format!("{name}>"),
             self.config.name_x,
             self.config.name_y,
-            9,
+            UI_TEXT_PX,
             TtfStyle::Bold,
         );
         for (i, line) in wrap_status_text(status, self.config.status_max_chars)
@@ -268,9 +268,9 @@ impl LayoutEngine {
                 &mut fb,
                 &line,
                 self.config.status_x,
-                self.config.status_y + i as i32 * 10,
-                9,
-                TtfStyle::Regular,
+                self.config.status_y + i as i32 * (UI_TEXT_PX as i32 + 1),
+                UI_TEXT_PX,
+                TtfStyle::Bold,
             );
         }
 
@@ -322,7 +322,7 @@ impl LayoutEngine {
             mode,
             self.config.mode_x,
             self.config.mode_y,
-            9,
+            UI_TEXT_PX,
             TtfStyle::Bold,
         );
 
@@ -431,8 +431,11 @@ fn draw_labeled_value_ttf(
     x: i32,
     y: i32,
 ) {
-    let label_w = draw_ttf_line(fb, label, x, y, 9, TtfStyle::Bold);
-    draw_ttf_line(fb, value, x + label_w, y, 9, TtfStyle::Regular);
+    // Both parts bold: our unhinted rasterizer drops the ~1px stems of Regular
+    // glyphs at this size, so bold (thicker stems that survive thresholding)
+    // reads far more clearly on the panel.
+    let label_w = draw_ttf_line(fb, label, x, y, UI_TEXT_PX, TtfStyle::Bold);
+    draw_ttf_line(fb, value, x + label_w, y, UI_TEXT_PX, TtfStyle::Bold);
 }
 
 fn draw_labeled_value(
@@ -559,12 +562,31 @@ fn blit_coverage(
 ) {
     for gy in 0..height {
         for gx in 0..width {
-            if coverage[gy * width + gx] > 127 {
+            // Lower-than-50% threshold. On a 1bpp panel a thin (~1px) stem of
+            // an unhinted glyph anti-aliases to ~half coverage split across two
+            // pixel columns, so a 50% (>127) cut drops the stem entirely --
+            // exactly the "letters missing strokes / not legible" look on real
+            // hardware (fontdue does no grid-fitting/hinting, unlike the
+            // FreeType rendering upstream's PIL uses). Cutting at ~35% keeps
+            // those partial-coverage stems as ink, giving fuller, more legible
+            // glyphs at the small UI sizes.
+            if coverage[gy * width + gx] >= COVERAGE_INK_THRESHOLD {
                 fb.set_pixel(x + gx as i32, y + gy as i32, true);
             }
         }
     }
 }
+
+/// Coverage (0..=255) at or above which a rasterized glyph pixel becomes ink.
+/// See [`blit_coverage`] for why this is well below 50%.
+const COVERAGE_INK_THRESHOLD: u8 = 150;
+
+/// Pixel size for the UI text (header/name/status/footer). Matches upstream
+/// pwnagotchi's DejaVuSansMono 10px here (`fonts.setup(10, 9, 10, ...)`). The
+/// legibility win over the previous 9px comes mostly from the lower
+/// [`COVERAGE_INK_THRESHOLD`] (fuller stems), not raw size, so this stays at 10
+/// to keep the header/footer within the OG's own field x-positions.
+const UI_TEXT_PX: u32 = 10;
 
 /// Blit a single pre-rasterized Unifont glyph cell onto `fb` at `(x, y)`
 /// (top-left origin), each source pixel replicated as a `scale x scale`
