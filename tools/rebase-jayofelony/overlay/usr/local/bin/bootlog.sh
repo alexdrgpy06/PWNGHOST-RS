@@ -44,6 +44,18 @@ echo "serial gadget tty (the COM4 the host sees, if a serial function is bound):
 ls -l /dev/ttyGS* 2>/dev/null || echo "  (no /dev/ttyGS* serial gadget)"
 echo "gadget-related kernel messages:"
 dmesg 2>/dev/null | grep -iE 'dwc2|gadget|g_ether|rndis|cdc|ecm|ncm|configfs' | tail -30 || echo "  (dmesg unavailable)"
+echo "--- Bluetooth (tethering / pairing: 'forget device' = agent/pairing reject) ---"
+systemctl status bluetooth --no-pager 2>/dev/null | head -6 || echo "  (no bluetooth service)"
+echo "bt-agent (NoInputNoOutput pairing agent):"
+systemctl status bt-agent --no-pager 2>/dev/null | head -6 || echo "  (no bt-agent service)"
+echo "controller state (Powered/Discoverable/Pairable + registered agent):"
+{ echo -e "show\nagent\ndefault-agent\nquit"; } | bluetoothctl 2>/dev/null | grep -iE 'Powered|Discoverable|Pairable|Alias|Agent|Controller' || echo "  (bluetoothctl unavailable)"
+echo "paired devices:"
+bluetoothctl devices Paired 2>/dev/null || bluetoothctl paired-devices 2>/dev/null || echo "  (none / unavailable)"
+echo "recent bluetooth/bt-agent journal:"
+journalctl -u bluetooth -u bt-agent --no-pager -n 20 2>/dev/null || echo "  (journal unavailable)"
+echo "bt_tether config (needs [plugins.bt_tether] mac = your phone's BT MAC):"
+grep -A6 'plugins.bt_tether' /etc/pwnghost/config.toml 2>/dev/null || echo "  (no [plugins.bt_tether] block)"
 echo "--- Network ---"
 ip addr
 nmcli -f DEVICE,TYPE,STATE,CONNECTION device 2>/dev/null
