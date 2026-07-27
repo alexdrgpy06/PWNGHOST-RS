@@ -2,20 +2,28 @@
 Description=PWNGHOST-RS composite USB gadget (NCM network + ACM serial console)
 Documentation=file:///usr/local/bin/pwnghost-usb-gadget.sh
 # configfs must be mounted and dwc2 loaded (via cmdline modules-load=dwc2)
-# before we can create/bind the gadget. Create it before networking so usb0
-# exists when the network layer configures it.
+# before we can create/bind the gadget.
 After=sys-kernel-config.mount systemd-modules-load.service
 Wants=sys-kernel-config.mount
-Before=network-pre.target networking.service dhcpcd.service
-Wants=network-pre.target
+# Deliberately NOT ordered Before networking/network.target: usb0 is brought up
+# by `allow-hotplug usb0` (ifupdown reacts whenever the interface appears) and
+# served by dnsmasq (bind-dynamic), so ordering doesn't matter -- and ordering
+# it before networking previously let a gadget-setup stall block the entire boot
+# (networking -> pwnghost-rs -> display). This service must never gate boot.
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/bin/pwnghost-usb-gadget.sh
+# Nudge the serial-console getty asynchronously AFTER the gadget (and thus
+# /dev/ttyGS0) exists. --no-block is mandatory: a synchronous systemctl call
+# from within this unit's own start job deadlocks. '-' so a failure is ignored.
+ExecStartPost=-/bin/systemctl --no-block restart serial-getty@ttyGS0.service
 # Tearing the gadget down on stop keeps a restart from hitting a half-bound
 # controller; best-effort so a missing gadget doesn't fail the stop.
 ExecStop=/bin/sh -c 'echo "" > /sys/kernel/config/usb_gadget/pwnghost/UDC 2>/dev/null || true'
+# Never let a hung gadget setup wedge boot: fail fast instead.
+TimeoutStartSec=45
 
 [Install]
 WantedBy=multi-user.target

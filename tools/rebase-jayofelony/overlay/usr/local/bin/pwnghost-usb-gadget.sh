@@ -77,7 +77,10 @@ ln -sf functions/acm.GS0  configs/c.1/
 ls /sys/class/udc | head -n1 > UDC
 echo "pwnghost-usb-gadget: bound NCM + ACM gadget to $(cat UDC)"
 
-# /dev/ttyGS0 now exists -- (re)start the login getty on it so the serial
-# console is live immediately (the unit is also enabled, but starting it here
-# guarantees it runs *after* the tty exists rather than racing gadget bind).
-systemctl restart serial-getty@ttyGS0.service 2>/dev/null || true
+# NOTE: do NOT call `systemctl restart serial-getty@ttyGS0` from here. This
+# script runs as a systemd oneshot ExecStart, and a synchronous systemctl call
+# back into systemd from inside a unit's own start job deadlocks -- it hung this
+# service forever, and because the service was ordered before networking, the
+# whole boot (networking -> network.target -> pwnghost-rs -> the e-ink display)
+# stalled behind it. The getty is instead nudged asynchronously from the unit's
+# ExecStartPost (systemctl --no-block), which cannot deadlock.

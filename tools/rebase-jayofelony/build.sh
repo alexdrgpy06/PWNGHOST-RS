@@ -388,7 +388,13 @@ install -m 755 "$ARTIFACTS_DIR/$RUST_TARGET/wlan_keepalive" "$ROOT_MNT/usr/local
 # configured -- a real, non-hardware explanation for near-zero real 802.11
 # frames being received even though monitor mode and channel hopping both
 # report success at every other layer.
-log "Installing hcxtools + iw"
+# bluez-tools provides /usr/bin/bt-agent, the NoInputNoOutput pairing agent our
+# bt-agent.service runs. Confirmed missing on real hardware: bt-agent.service
+# crash-looped ("Failed to locate executable /usr/bin/bt-agent") hundreds of
+# times, so no pairing agent was ever registered -- which is exactly why a phone
+# trying to pair for Bluetooth tethering was rejected/"forgot the device"
+# immediately. Installing bluez-tools makes the agent actually run.
+log "Installing hcxtools + iw + bluez-tools"
 chroot "$ROOT_MNT" /bin/bash -euo pipefail -c "
 export DEBIAN_FRONTEND=noninteractive
 # Raspberry Pi's own mirror (raspbian.raspberrypi.org, the source for the
@@ -400,7 +406,7 @@ export DEBIAN_FRONTEND=noninteractive
 # rather than letting one flaky window fail the entire multi-minute image
 # build.
 for attempt in 1 2 3 4 5; do
-    if apt-get update && apt-get install -y --no-install-recommends curl ca-certificates hcxtools iw; then
+    if apt-get update && apt-get install -y --no-install-recommends curl ca-certificates hcxtools iw bluez-tools; then
         break
     fi
     if [ \"\$attempt\" = 5 ]; then
