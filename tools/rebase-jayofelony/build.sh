@@ -103,6 +103,17 @@ case "$BOARD" in
     *) echo "build.sh: unknown BOARD='$BOARD' (expected pi-zero-w or pi-zero-2w)" >&2; exit 1 ;;
 esac
 
+# KEEP_PWNAGOTCHI=1 builds an *alternate* image variant: the stock jayofelony
+# Python pwnagotchi stack is left fully intact (NOT stripped, and pwnghost-rs is
+# NOT installed), and only our generic, non-conflicting board/SD-card hardening
+# is layered on top. Default (unset/0) is the normal rebase build that replaces
+# pwnagotchi with pwnghost-rs. Every pwnghost-rs-specific step below is guarded
+# on this so the default path stays byte-identical.
+KEEP_PWNAGOTCHI="${KEEP_PWNAGOTCHI:-0}"
+if [ "$KEEP_PWNAGOTCHI" = "1" ]; then
+    echo "build.sh: KEEP_PWNAGOTCHI=1 -- keeping stock Python pwnagotchi, adding hardening only"
+fi
+
 # Candidate binfmt handler names differ by target architecture -- an
 # aarch64 chroot needs qemu-aarch64 registered, not qemu-arm, and vice
 # versa. Same "Docker Desktop's WSL2 VM may already have this registered
@@ -236,8 +247,14 @@ ROOT_MNT="$WORK_DIR/mnt-root"
 # BASE_VERSION=2.8.9 for a board silently overwrote a previous
 # BASE_VERSION=2.9.5.3 build for the same board (confirmed the hard way:
 # lost track of which build was actually being tested on real hardware).
-OUT_IMG="$WORK_DIR/pwnghost-rs-rebased-${BOARD}-${BASE_VERSION}.img"
-OUT_XZ="$WORK_DIR/pwnghost-rs-rebased-${BOARD}-${BASE_VERSION}.img.xz"
+if [ "$KEEP_PWNAGOTCHI" = "1" ]; then
+    # Distinct name so the keep-pwnagotchi variant never clobbers the Rust image.
+    OUT_IMG="$WORK_DIR/pwnagotchi-hardened-${BOARD}-${BASE_VERSION}.img"
+    OUT_XZ="$WORK_DIR/pwnagotchi-hardened-${BOARD}-${BASE_VERSION}.img.xz"
+else
+    OUT_IMG="$WORK_DIR/pwnghost-rs-rebased-${BOARD}-${BASE_VERSION}.img"
+    OUT_XZ="$WORK_DIR/pwnghost-rs-rebased-${BOARD}-${BASE_VERSION}.img.xz"
+fi
 
 log() { echo -e "\e[32m=== $* ===\e[0m"; }
 
@@ -346,6 +363,9 @@ mount --bind /dev "$ROOT_MNT/dev"
 # our own api.rest credentials) is installed by the overlay-copy step
 # below. pwngrid (mesh) is a separate, not-yet-decided workstream (see
 # REWORK_PLAN.md) and stays removed.
+if [ "$KEEP_PWNAGOTCHI" = "1" ]; then
+    log "Keeping stock pwnagotchi/pwngrid stack (skipping strip)"
+else
 log "Stripping Python pwnagotchi/pwngrid stack (keeping bettercap's binary)"
 chroot "$ROOT_MNT" /bin/bash -euo pipefail -c '
 systemctl disable pwnagotchi.service pwngrid-peer.service 2>/dev/null || true
@@ -367,11 +387,14 @@ apt-get autoremove -y --purge 2>/dev/null || true
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 '
+fi
 
 # --- 6. Splice in our own binary + config + systemd units -----------------
+if [ "$KEEP_PWNAGOTCHI" != "1" ]; then
 log "Installing pwnghost-rs ($RUST_TARGET) + overlay"
 install -m 755 "$ARTIFACTS_DIR/$RUST_TARGET/pwnghost-rs" "$ROOT_MNT/usr/local/bin/pwnghost-rs"
 install -m 755 "$ARTIFACTS_DIR/$RUST_TARGET/wlan_keepalive" "$ROOT_MNT/usr/local/bin/wlan_keepalive"
+fi
 
 # AngryOxide is no longer part of this image (Phase 1 of the rework
 # replaced it with bettercap -- kept installed on this base image already,
@@ -442,8 +465,10 @@ sed -i 's/^dtoverlay=spi1-3cs/#dtoverlay=spi1-3cs/' "$BOOT_MNT/config.txt"
 # dwc2) so it does not grab the single USB Device Controller before the
 # composite gadget can bind it; usb0 static IP + dnsmasq (below and in the
 # overlay) then give http://10.0.0.2:8080 / ssh pi@10.0.0.2 on plug-in.
+if [ "$KEEP_PWNAGOTCHI" != "1" ]; then
 log "Switching USB gadget from g_ether (RNDIS) to libcomposite NCM+ACM (Windows 11)"
 sed -i 's/,g_ether//g; s/g_ether,//g; s/g_ether//g' "$BOOT_MNT/cmdline.txt"
+fi
 
 # Modest overclock + matching over_voltage, user-requested. Per-board values
 # since Zero W (BCM2835, single-core ARM1176JZF-S) and Zero 2W (BCM2710A1,
@@ -495,6 +520,23 @@ esac
 # symlink). This is the exact same bug already documented in
 # pi-gen/stage5/01-runtime-overlay/00-run.sh for the from-scratch build --
 # missed here because this script wasn't written by copying that one.
+if [ "$KEEP_PWNAGOTCHI" = "1" ]; then
+    # Keep-pwnagotchi variant: DO NOT rsync the full pwnghost-rs overlay (it would
+    # overwrite pwnagotchi's own bettercap.service and install our config/daemon).
+    # Copy only the generic, non-conflicting hardening the stock base was verified
+    # to lack: wifi-country/rfkill (helps capture) + boot diagnostics. zram-backed
+    # logging + safe-shutdown are a deliberate follow-up, added once this base is
+    # confirmed to boot with pwnagotchi intact.
+    log "Installing hardening-only overlay (keeping pwnagotchi)"
+    # wifi-country.sh drops a marker under /etc/pwnghost; create it so the
+    # oneshot completes cleanly even though the Rust config dir isn't installed.
+    install -d -m 755 "$ROOT_MNT/etc/pwnghost"
+    install -D -m 644 "$OVERLAY_DIR/etc/systemd/system/wifi-country.service" "$ROOT_MNT/etc/systemd/system/wifi-country.service"
+    install -D -m 755 "$OVERLAY_DIR/usr/local/bin/wifi-country.sh"            "$ROOT_MNT/usr/local/bin/wifi-country.sh"
+    install -D -m 644 "$OVERLAY_DIR/etc/systemd/system/bootlog.service"       "$ROOT_MNT/etc/systemd/system/bootlog.service"
+    install -D -m 755 "$OVERLAY_DIR/usr/local/bin/bootlog.sh"                 "$ROOT_MNT/usr/local/bin/bootlog.sh"
+    chroot "$ROOT_MNT" /bin/bash -c 'systemctl enable wifi-country.service bootlog.service 2>/dev/null || true'
+else
 rsync -a -K "$OVERLAY_DIR/" "$ROOT_MNT/"
 # ROOT_MNT is a loop-mounted ext4 filesystem living inside base.img, which
 # itself sits on WORK_DIR -- a Docker Desktop bind mount from the Windows
@@ -613,6 +655,7 @@ systemctl enable dnsmasq.service 2>/dev/null || true
     sync "$ROOT_MNT"
     sleep 2
 done
+fi
 
 # --- 7. Unmount, fsck, shrink, recompress ---------------------------------
 log "Unmounting for fsck"
