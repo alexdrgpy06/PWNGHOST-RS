@@ -535,6 +535,27 @@ if [ "$KEEP_PWNAGOTCHI" = "1" ]; then
     install -D -m 755 "$OVERLAY_DIR/usr/local/bin/wifi-country.sh"            "$ROOT_MNT/usr/local/bin/wifi-country.sh"
     install -D -m 644 "$OVERLAY_DIR/etc/systemd/system/bootlog.service"       "$ROOT_MNT/etc/systemd/system/bootlog.service"
     install -D -m 755 "$OVERLAY_DIR/usr/local/bin/bootlog.sh"                 "$ROOT_MNT/usr/local/bin/bootlog.sh"
+    # Configure pwnagotchi for the Waveshare 2.13" V4 e-ink. The base ships the
+    # driver (ui/hw/waveshare2in13_V4.py) but leaves the display disabled and
+    # its example points at the wrong panel ("waveshare_2"). Append the correct
+    # overrides to pwnagotchi's user config.toml. Type string "waveshare_4" is
+    # what pwnagotchi's own factory maps to WaveshareV4 (verified from the base
+    # image's ui/hw/__init__.py). rotation=180 matches this panel; ui.fps stays
+    # at pwnagotchi's default 0 (event-driven refresh -- calm, no ghosting, via
+    # pwnagotchi's own battle-tested V4 driver). GPIO17 for the e-ink RST is
+    # freed by the dtoverlay=spi1-3cs disable already applied above.
+    if [ -f "$ROOT_MNT/etc/pwnagotchi/config.toml" ]; then
+        cat >> "$ROOT_MNT/etc/pwnagotchi/config.toml" <<'PWNCFG'
+
+# --- pwnghost hardening: enable the Waveshare 2.13" V4 e-ink display ---
+ui.display.enabled = true
+ui.display.type = "waveshare_4"
+ui.display.rotation = 180
+PWNCFG
+        log "Enabled Waveshare V4 e-ink in pwnagotchi config.toml"
+    else
+        echo "build.sh: WARN /etc/pwnagotchi/config.toml missing -- display not configured" >&2
+    fi
     chroot "$ROOT_MNT" /bin/bash -c 'systemctl enable wifi-country.service bootlog.service 2>/dev/null || true'
 else
 rsync -a -K "$OVERLAY_DIR/" "$ROOT_MNT/"
