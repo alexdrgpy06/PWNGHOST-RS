@@ -192,55 +192,23 @@ fn closest_peer_face_and_line(peers: &[pwncore::Peer]) -> Option<(String, String
 /// the real mood face cached from the last epoch tick) because they carry
 /// meaning the scan animation must not paint over.
 fn animated_face(
-    mood: pwncore::Mood,
+    _mood: pwncore::Mood,
     base_face: &'static str,
-    tick: u64,
-    good_mood: bool,
+    _tick: u64,
+    _good_mood: bool,
 ) -> &'static str {
-    use pwncore::Mood;
-    // Only the passive "looking around" recon moods animate; genuine event
-    // moods (a capture, Sad/Angry/Bored/Lonely, uploading, a friend greeting,
-    // sleeping) carry meaning and are shown unchanged as `base_face` (the real
-    // mood face cached from the last epoch tick) so the scan animation doesn't
-    // paint over them.
-    match mood {
-        Mood::LookR | Mood::LookL | Mood::LookRHappy | Mood::LookLHappy | Mood::Awake => {
-            // Alternate gaze direction every display tick, exactly like real
-            // pwnagotchi's `ui/view.py` `wait()` loop (LOOK_R <-> LOOK_L, using
-            // the happy gaze variants when in a good mood). This is most of
-            // what makes the idle screen feel alive at fps=1. `face_variants()[0]`
-            // (not `face()`) gives a stable two-frame alternation instead of a
-            // random flicker among a mood's multiple variants.
-            let gaze = if tick % 2 == 0 {
-                if good_mood { Mood::LookRHappy } else { Mood::LookR }
-            } else if good_mood {
-                Mood::LookLHappy
-            } else {
-                Mood::LookL
-            };
-            gaze.face_variants()[0]
-        }
-        // Sleep "breathing": upstream animates the dozing face too. Cycle
-        // through Sleep's dozing variants slowly (~4s/frame) so it looks
-        // alive at rest without hammering the panel all night.
-        Mood::Sleep => {
-            let v = Mood::Sleep.face_variants();
-            v[((tick / 4) as usize) % v.len()]
-        }
-        // Upload "blinking": cycle the 1__0 / 1__1 / 0__1 faces each tick
-        // while a handshake upload is in flight, matching upstream's blinking
-        // upload animation.
-        Mood::Upload => {
-            let v = Mood::Upload.face_variants();
-            v[(tick as usize) % v.len()]
-        }
-        // Every genuine event/mood face (Intense while attacking, Happy/
-        // Excited/Grateful on a capture, Bored/Sad/Lonely/Angry when starved,
-        // Motivated/Friend with peers) is shown unchanged -- it carries meaning
-        // and, like upstream, is a single (randomly chosen) face held until the
-        // state changes, not a per-tick animation.
-        _ => base_face,
-    }
+    // Calm / stock-pwnagotchi display behavior (chosen by the user after the
+    // per-tick fps=1 animation produced too much ghosting + full-refresh
+    // flashing on the real e-ink panel). The face is NOT animated every display
+    // tick. It changes only when the agent's epoch/mood changes -- and
+    // `personality::compute_mood` already alternates LookR/LookL per epoch and
+    // swaps in the event faces (Intense/Happy/Sad/Friend/Sleep/...) -- so the
+    // gaze shifts slowly, once per cycle, instead of every second. With the face
+    // static between epochs, the per-second display tick sees no change and
+    // skips the physical refresh (see the dirty-tracking in the main loop), so
+    // the panel stays calm: minimal partial refreshes -> minimal ghosting, and
+    // the ghost-clearing full refresh is needed only rarely.
+    base_face
 }
 
 fn check_internet() -> bool {
