@@ -209,10 +209,19 @@ cargo run -q --example render_preview -p ui-display   # writes /tmp/*.png
 6. **Both bases** build clean via `build.sh` with the fixes; default Rust path
    unchanged (regression: existing Rust image still builds identically).
 
-## Open Questions
+## Findings (updated during implementation)
 
-- Is the `-95`/tx-power op coming from bettercap's default behavior, the
-  `pwnagotchi-auto` caplet, or a pwnagotchi config knob? (Determines A2's exact fix.)
+- **T7/A2 resolved: the tx-power `-95` is a symptom, not the root.** Confirmed by
+  mounting the 2.8.9 base: neither the `pwnagotchi-auto` caplet (`set
+  wifi.interface wlan0mon` only) nor pwnagotchi's Python sets tx-power. It comes
+  from **bettercap's own `wifi.recon` module** (built-in) and is logged as a
+  non-fatal `[war]`. The actual trigger of the crash-loop is bettercap going
+  **unresponsive under load on the slow Pi Zero 2W** (`RemoteDisconnected`),
+  which pwnagotchi's recovery over-reacts to by restarting bettercap + itself.
+  → **The priority root fix is now T3 (damp the restart), not T7.** A2 downgrades
+  to "optional: patch bettercap to skip the tx-power set" (Go binary, harder).
+
+## Open Questions
 - Does the user's specific board report BCM43430 or BCM43436B0? (Log showed
   `BCM43430/1` — affects whether A6/keepalive tuning applies.)
 - Is the 64-bit `2.6.4` Python variant worth salvaging (stock arm64 pwnagotchi
