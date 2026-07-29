@@ -544,6 +544,8 @@ if [ "$KEEP_PWNAGOTCHI" = "1" ]; then
     install -D -m 755 "$OVERLAY_DIR/usr/local/bin/wifi-country.sh"            "$ROOT_MNT/usr/local/bin/wifi-country.sh"
     install -D -m 644 "$OVERLAY_DIR/etc/systemd/system/bootlog.service"       "$ROOT_MNT/etc/systemd/system/bootlog.service"
     install -D -m 755 "$OVERLAY_DIR/usr/local/bin/bootlog.sh"                 "$ROOT_MNT/usr/local/bin/bootlog.sh"
+    # Disable WiFi power-save (SDIO monitor-mode crash trigger, STABILITY_SPEC A1).
+    install -D -m 644 "$OVERLAY_DIR/etc/udev/rules.d/70-wifi-powersave-off.rules" "$ROOT_MNT/etc/udev/rules.d/70-wifi-powersave-off.rules"
     # Configure pwnagotchi for the Waveshare 2.13" V4 e-ink. The base ships the
     # driver (ui/hw/waveshare2in13_V4.py) but leaves the display disabled and
     # its example points at the wrong panel ("waveshare_2"). Append the correct

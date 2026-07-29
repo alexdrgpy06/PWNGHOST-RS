@@ -1,0 +1,9 @@
+# Disable WiFi power-save the instant the interface appears.
+#
+# brcmfmac power-save lets the Pi Zero 2W SDIO radio sleep, which is a known
+# monitor-mode instability trigger (the "Firmware has halted" class of crash --
+# see docs/parity/STABILITY_SPEC.md A1). `iw ... set power_save off` is
+# idempotent and harmless if already off. Fires per-interface on `add` (and
+# `change` for wlan0, which may be renamed/reconfigured by pwnagotchi/monstart).
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="wlan0mon", RUN+="/usr/sbin/iw dev wlan0mon set power_save off"
+ACTION=="add|change", SUBSYSTEM=="net", KERNEL=="wlan0", RUN+="/usr/sbin/iw dev wlan0 set power_save off"
