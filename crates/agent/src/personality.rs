@@ -304,25 +304,18 @@ impl Personality {
         }
 
         match epoch.mode {
-            // Real pwnagotchi's view.py alternates LOOK_R/LOOK_L (its
-            // `wait()` step toggle) while idle/exploring rather than
-            // freezing on one -- this previously always returned a fixed
-            // `Mood::LookR` for every Recon epoch, so the face never
-            // varied for as long as the agent stayed in Recon (the common
-            // case: no handshakes yet, blind_epochs below the Bored
-            // threshold, no peers). Confirmed on real hardware: face
-            // stuck on "( ⚆_⚆)" the entire session despite 14 real APs
-            // and active channel-hopping. Alternate by epoch parity so
-            // consecutive epochs actually differ.
-            AgentMode::Recon => {
-                if epoch.epoch.is_multiple_of(2) {
-                    Mood::LookR
-                } else {
-                    Mood::LookL
-                }
-            }
+            // Idle recon shows ONE fixed face. This used to alternate
+            // LookR/LookL by epoch parity to avoid a "frozen" look, but on the
+            // real e-ink panel the per-epoch gaze shift is exactly what leaves
+            // stacked ghost-eyes (the previous eye position never gets driven
+            // back to white on a partial refresh -- see docs/parity/
+            // STABILITY_SPEC.md D1, and the user's hardware photos). The user
+            // explicitly chose the calm/stock look over liveliness, so pin the
+            // idle face; genuine mood/event faces (Intense/Happy/Sad/...) still
+            // change on real state transitions, just not every epoch.
+            AgentMode::Recon => Mood::LookR,
             AgentMode::Attack => Mood::Intense,
-            AgentMode::Hop => Mood::LookL,
+            AgentMode::Hop => Mood::LookR,
             AgentMode::Sleep => Mood::Sleep,
         }
     }
@@ -425,15 +418,15 @@ mod tests {
     fn test_mood_computation() {
         let p = Personality::default();
 
-        // No APs, no peers, Recon mode -> alternates LookR/LookL by epoch
-        // parity (matching real pwnagotchi's look-around idle animation,
-        // rather than freezing on a single fixed face for the whole
-        // session).
+        // No APs, no peers, Recon mode -> a single FIXED idle face (LookR),
+        // not per-epoch alternation. Alternating shifted the eyes every epoch
+        // and left stacked ghost-images on the real e-ink panel; the user chose
+        // the calm/stock look, so the idle face is pinned (see compute_mood).
         let even_epoch = EpochState::new(0, Channel::new(1).unwrap());
         assert_eq!(p.compute_mood(&even_epoch, &[]), Mood::LookR);
 
         let odd_epoch = EpochState::new(1, Channel::new(1).unwrap());
-        assert_eq!(p.compute_mood(&odd_epoch, &[]), Mood::LookL);
+        assert_eq!(p.compute_mood(&odd_epoch, &[]), Mood::LookR);
     }
 
     #[test]

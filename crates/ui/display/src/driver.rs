@@ -310,14 +310,18 @@ pub struct DisplayDriver {
     partials_since_full: u32,
 }
 
-/// Do a full (ghost-clearing) refresh every this many partial refreshes.
-/// Partial refreshes never drive black->white pixels back to white on this
-/// panel (its 0x26 baseline stays blank -- see `epd_v4`), so ghost ink builds
-/// up; a periodic full refresh clears it. With the calm (non-animated) face the
-/// panel only partial-refreshes on real changes plus a ~30s idle heartbeat, so
-/// this maps to a full-refresh flash only roughly every ~10 minutes when idle
-/// -- rare, as the user asked, while still clearing slow ghost buildup.
-const FULL_REFRESH_EVERY: u32 = 20;
+/// Do a full (ghost-clearing) refresh every this many partial refreshes, or
+/// **0 to disable** the periodic full refresh entirely.
+///
+/// Disabled (0): on real hardware the periodic full refresh rendered as an ugly
+/// gray-speckle flash (the user's photo), which read as *worse* than the
+/// ghosting it was clearing. With the idle face now pinned (no per-epoch gaze
+/// shift -- see `personality::compute_mood`), the panel partial-refreshes only
+/// on genuine state changes, so almost no ghost accumulates and the flash isn't
+/// worth it. This matches pwnagotchi's own fps=0 behavior (no periodic full
+/// cycle). The first-frame full refresh (init) and any explicit `update(false)`
+/// still happen. See docs/parity/STABILITY_SPEC.md D2.
+const FULL_REFRESH_EVERY: u32 = 0;
 
 impl DisplayDriver {
     pub fn new(config: &DisplayConfig) -> Result<Self> {
@@ -385,7 +389,7 @@ impl DisplayDriver {
         //    refresh a true differential broke refresh on real hardware, so we
         //    use a periodic full refresh instead.
         self.partials_since_full = self.partials_since_full.saturating_add(1);
-        let periodic_full = self.partials_since_full >= FULL_REFRESH_EVERY;
+        let periodic_full = FULL_REFRESH_EVERY > 0 && self.partials_since_full >= FULL_REFRESH_EVERY;
         let force_full = !partial || !self.has_refreshed_once || periodic_full;
         let effective_partial = partial && !force_full;
         self.has_refreshed_once = true;

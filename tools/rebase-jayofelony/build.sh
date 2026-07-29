@@ -479,25 +479,34 @@ fi
 # opposite direction from mitigating the still-unresolved reboot-loop
 # investigation (see HANDOFF.md) -- only worth doing once power delivery
 # itself is confirmed not to be the cause.
-log "Applying overclock + over_voltage for $BOARD"
-case "$BOARD" in
-    pi-zero-w)
-        cat >> "$BOOT_MNT/config.txt" <<'EOF'
+# Overclock is now OPT-IN (default OFF). over_voltage/arm_freq raise peak current
+# draw, which -- on a Pi Zero 2W already power-marginal with e-ink + WiFi monitor
+# mode (worse off a PC USB port) -- aggravates the reboot-loop / SDIO firmware
+# instability we chase in docs/parity/STABILITY_SPEC.md. Stock clocks are the
+# safe default; set PWNGHOST_OVERCLOCK=1 only once power delivery is confirmed.
+if [ "${PWNGHOST_OVERCLOCK:-0}" = "1" ]; then
+    log "Applying overclock + over_voltage for $BOARD (PWNGHOST_OVERCLOCK=1)"
+    case "$BOARD" in
+        pi-zero-w)
+            cat >> "$BOOT_MNT/config.txt" <<'EOF'
 
 # Modest overclock (Pi Zero W / BCM2835, stock 1000MHz)
 over_voltage=2
 arm_freq=1100
 EOF
-        ;;
-    pi-zero-2w)
-        cat >> "$BOOT_MNT/config.txt" <<'EOF'
+            ;;
+        pi-zero-2w)
+            cat >> "$BOOT_MNT/config.txt" <<'EOF'
 
 # Modest overclock (Pi Zero 2W / BCM2710A1, stock 1000MHz)
 over_voltage=4
 arm_freq=1200
 EOF
-        ;;
-esac
+            ;;
+    esac
+else
+    log "Skipping overclock (stock clocks; set PWNGHOST_OVERCLOCK=1 to enable)"
+fi
 
 # overlay/ (see this directory) carries our own config.toml,
 # pwnghost-rs.service, wlan_keepalive.service, monstart/monstop, and the
