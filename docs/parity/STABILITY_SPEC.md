@@ -211,6 +211,22 @@ cargo run -q --example render_preview -p ui-display   # writes /tmp/*.png
 
 ## Findings (updated during implementation)
 
+- **T10 — the endurance blocker (open): SDIO monitor-mode firmware halt.** After
+  T8+T9, the device WORKED (captured 15 handshakes / 5 pcaps) then went blind
+  after ~20 min. The BCM43430/1 SDIO firmware destabilizes under sustained
+  monitor mode: bettercap's endpoint (:8081) dies, then every epoch reports
+  `error 400: wifi.interface not set or not found` (blind=1, hops=0). pwnagotchi's
+  `fix_services` recovery is **process-level only** — it restarts bettercap but
+  does not rebuild the halted interface, so bettercap comes back blind. **Fix:**
+  prevent (oxigotchi `wlan_keepalive`) + detect + **rebuild the interface**
+  (rmmod/modprobe brcmfmac → monstart → verify wlan0mon UP → restart bettercap),
+  with backoff (T3). NO GPIO WL_REG_ON power-cycle, NO auto-reboot. Applies to
+  BOTH variants; Rust must build this natively (it skips T8/T9 for free but not
+  T10). Full analysis: `docs/parity/HANDOFF-2026-07-30-stability-and-rust-parity.md`.
+- **T9 — AI brain corruption (fixed): `ai.enabled = false`.** On 512MB the
+  TensorFlow-Lite brain load thrashed zram swap and triggered a single EXT4
+  inode-checksum corruption + bad page maps in `iw`, freezing at "waiting". No
+  under-voltage. AI only tunes channel-hop policy, so disabling it is lossless.
 - **ACTUAL crash-loop root cause (32-bit, after T1+T2): the pwngrid mesh, not
   bettercap/firmware.** The `pwnagotchi.log` shows an unhandled traceback:
   `mesh/utils.py::_on_face_change → grid.set_advertisement_data → POST
