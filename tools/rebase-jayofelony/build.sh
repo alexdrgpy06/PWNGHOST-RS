@@ -577,15 +577,26 @@ ui.display.rotation = 180
 personality.advertise = false
 main.plugins.grid.enabled = false
 main.plugins.grid.report = false
+
+# --- pwnghost hardening: disable the RL "AI" brain on the 512MB Zero 2W ---
+# The TensorFlow-Lite brain load spikes memory hard on 512MB RAM, thrashing the
+# zram swap; on this board that triggered a single EXT4 inode-checksum corruption
+# plus bad page maps in the concurrent iw channel-hopper, freezing forward
+# progress right after "entering auto mode" (the observed "stuck on waiting").
+# The AI failed to start anyway ("AI not loaded"). It only tunes the channel-hop
+# policy via reinforcement learning -- pwnagotchi captures handshakes fine on the
+# deterministic default -- so disabling it removes the trigger with no loss.
+ai.enabled = false
 PWNCFG
         log "Enabled Waveshare V4 e-ink in pwnagotchi config.toml"
     else
         echo "build.sh: WARN /etc/pwnagotchi/config.toml missing -- display not configured" >&2
     fi
-    # pwngrid-peer panics on startup on this board (dead :8666) and just
-    # crash-loops; with advertise/grid disabled above it is unused, so mask it
-    # to stop the restart spam. Standalone pwning does not need it.
-    chroot "$ROOT_MNT" /bin/bash -c 'systemctl enable wifi-country.service bootlog.service 2>/dev/null || true; systemctl disable pwngrid-peer.service 2>/dev/null || true'
+    # The pwngrid mesh is unused here (advertise/grid disabled above) and its Go
+    # daemon panics on startup on this board, so remove it entirely: mask the
+    # service so nothing -- boot, dependency, or manual start -- can bring it
+    # back up. Standalone pwning does not need the mesh.
+    chroot "$ROOT_MNT" /bin/bash -c 'systemctl enable wifi-country.service bootlog.service 2>/dev/null || true; systemctl mask pwngrid-peer.service 2>/dev/null || true'
 else
 rsync -a -K "$OVERLAY_DIR/" "$ROOT_MNT/"
 # ROOT_MNT is a loop-mounted ext4 filesystem living inside base.img, which
