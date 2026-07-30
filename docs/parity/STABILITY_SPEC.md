@@ -211,6 +211,20 @@ cargo run -q --example render_preview -p ui-display   # writes /tmp/*.png
 
 ## Findings (updated during implementation)
 
+- **ACTUAL crash-loop root cause (32-bit, after T1+T2): the pwngrid mesh, not
+  bettercap/firmware.** The `pwnagotchi.log` shows an unhandled traceback:
+  `mesh/utils.py::_on_face_change → grid.set_advertisement_data → POST
+  127.0.0.1:8666/api/v1/mesh/data → ConnectionError [Errno 111] refused`.
+  `pwngrid` (the Go mesh peer) **panics on startup on this board** (`status=2`),
+  so :8666 is dead; pwnagotchi POSTs a mesh advertisement on every face change
+  and the unhandled error **crashes the daemon**, restarted by systemd every
+  ~40s. T1 (no overclock) + T2 (power-save off) were confirmed working (Pi up
+  8+ min, no reboot) but did not touch this. **Fix (T8, baked in):**
+  `personality.advertise = false` (unregisters the crashing callback --
+  `start_advertising` only registers it when advertise is true) + disable the
+  grid plugin + mask `pwngrid-peer`. Standalone pwning is unaffected. This
+  supersedes T3/T7 as the blocker for this variant.
+
 - **T7/A2 resolved: the tx-power `-95` is a symptom, not the root.** Confirmed by
   mounting the 2.8.9 base: neither the `pwnagotchi-auto` caplet (`set
   wifi.interface wlan0mon` only) nor pwnagotchi's Python sets tx-power. It comes

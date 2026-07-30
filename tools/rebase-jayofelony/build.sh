@@ -562,12 +562,30 @@ if [ "$KEEP_PWNAGOTCHI" = "1" ]; then
 ui.display.enabled = true
 ui.display.type = "waveshare_4"
 ui.display.rotation = 180
+
+# --- pwnghost hardening: stop the pwngrid mesh crash-loop ---
+# pwngrid (the Go mesh peer daemon on 127.0.0.1:8666) panics on startup on this
+# board, so its port is dead. pwnagotchi registers an on-face-change callback
+# that POSTs a mesh advertisement to :8666 -- with pwngrid down every face change
+# raises an unhandled ConnectionError that crashes the whole daemon, which
+# systemd then restarts every ~40s (the observed crash-loop; see the traceback
+# in pwnagotchi.log and docs/parity/STABILITY_SPEC.md). personality.advertise
+# gates whether that callback is even registered (mesh/utils.py::start_advertising),
+# so disabling it removes the crash path. The grid plugin (online leaderboard)
+# also needs pwngrid + internet, so disable it too. Standalone pwning is
+# unaffected -- only the opt-in online mesh is.
+personality.advertise = false
+main.plugins.grid.enabled = false
+main.plugins.grid.report = false
 PWNCFG
         log "Enabled Waveshare V4 e-ink in pwnagotchi config.toml"
     else
         echo "build.sh: WARN /etc/pwnagotchi/config.toml missing -- display not configured" >&2
     fi
-    chroot "$ROOT_MNT" /bin/bash -c 'systemctl enable wifi-country.service bootlog.service 2>/dev/null || true'
+    # pwngrid-peer panics on startup on this board (dead :8666) and just
+    # crash-loops; with advertise/grid disabled above it is unused, so mask it
+    # to stop the restart spam. Standalone pwning does not need it.
+    chroot "$ROOT_MNT" /bin/bash -c 'systemctl enable wifi-country.service bootlog.service 2>/dev/null || true; systemctl disable pwngrid-peer.service 2>/dev/null || true'
 else
 rsync -a -K "$OVERLAY_DIR/" "$ROOT_MNT/"
 # ROOT_MNT is a loop-mounted ext4 filesystem living inside base.img, which
