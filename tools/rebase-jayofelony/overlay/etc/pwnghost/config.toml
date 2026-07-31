@@ -6,7 +6,13 @@ mon_start_cmd = "/usr/bin/monstart"
 mon_stop_cmd = "/usr/bin/monstop"
 mon_max_blind_epochs = 50
 no_restart = false
-whitelist = []
+whitelist = [
+    "MuggleNetworkThingy",
+    "MuggleNetworkThingy5G",
+    "D8:EF:42:A8:A2:1E",
+    "A8:C0:92:F7:DC:5A",
+    "30:AA:E4:A8:CD:99",
+]
 confd = "/etc/pwnghost/conf.d/"
 custom_plugin_repos = []
 custom_plugins = "/usr/local/share/pwnghost/custom-plugins/"
@@ -159,6 +165,18 @@ enabled = true
 
 [plugins.bt_tether]
 enabled = true
+# Your phone's BLUETOOTH MAC (NOT its Wi-Fi MAC). Find it with, on the device:
+#   sudo bluetoothctl   then   scan on   (watch for your phone), or read it from
+#   the phone's Bluetooth settings ("About"/device info). Until this is set the
+#   bt_tether plugin logs "no phone MAC configured ... tethering disabled" and
+#   does nothing -- that is the #1 reason BT tethering never starts.
+# You must also, on the PHONE: pair the Pi, and turn ON "Bluetooth tethering"
+# (Android) / "Personal Hotspot" (iPhone). Then bt-pan-connect brings up bnep0
+# and routes the Pi's internet over it.
+# Uncomment and set your phone's Bluetooth MAC to enable tethering:
+# mac = "AA:BB:CC:DD:EE:FF"
+# How often (in epochs) to re-check / re-establish the tether.
+check_interval = 10
 
 [plugins.fix_services]
 enabled = true

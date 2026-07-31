@@ -267,6 +267,30 @@ pub enum AgentMode {
     Sleep,
 }
 
+/// True if every glyph in `face` renders in the panel UI font
+/// (DejaVuSansMono-Bold, the same font real pwnagotchi uses for the face).
+///
+/// The font has no coverage for CJK ideographs/kana, Hangul, Kannada, or the
+/// half/full-width and CJK vertical-form punctuation blocks. A face string
+/// touching any of those draws as a `.notdef` box upstream and as a
+/// blocky/blank glyph on our panel, so [`Mood::face`] avoids those variants.
+/// This is a property of the *fixed* shipped UI font, not a runtime font
+/// query, so encoding the blocks here keeps `pwncore` free of a font
+/// dependency while still driving selection correctly.
+pub fn face_is_display_renderable(face: &str) -> bool {
+    !face.chars().any(|c| {
+        matches!(c as u32,
+            0x0C80..=0x0CFF   // Kannada
+            | 0x3040..=0x30FF // Hiragana + Katakana
+            | 0x31F0..=0x31FF // Katakana phonetic extensions
+            | 0x3400..=0x9FFF // CJK unified ideographs (+ extension A)
+            | 0xAC00..=0xD7A3 // Hangul syllables
+            | 0xFE30..=0xFE4F // CJK compatibility / vertical forms
+            | 0xFF00..=0xFFEF // Half-width & full-width forms
+        )
+    })
+}
+
 /// Classic pwnagotchi moods (21 moods)
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -340,13 +364,38 @@ impl Mood {
     /// A random face for this mood, matching real pwnagotchi's own
     /// `_get_random_face` behavior. See [`Mood::face_variants`] for why this
     /// is randomized rather than a fixed single string.
+    ///
+    /// Selection is restricted to variants that render cleanly in the UI font
+    /// (see [`face_is_display_renderable`]). A handful of upstream variants
+    /// use CJK / Hangul / Kannada / full-width glyphs (`(단__단)`, `(°ロ°)`,
+    /// `(ಥ﹏ಥ)`, `(￣ヘ￣)`, ...) that **DejaVuSansMono-Bold does not contain** --
+    /// the exact font real pwnagotchi renders faces with -- so upstream itself
+    /// draws those as `.notdef` tofu boxes, and our device drew them blocky
+    /// (via the Unifont fallback atlas) or blank (glyph absent from the atlas
+    /// too). Both read as "broken faces" on the panel. Every mood has at least
+    /// one glyph-clean variant, so preferring those keeps every on-screen face
+    /// crisp and identical to how upstream draws its renderable faces, while
+    /// still only ever showing genuine upstream face strings. The full
+    /// [`Mood::face_variants`] table is left untouched as the parity source of
+    /// truth (and is what the web UI, which has full font coverage, can use).
     pub fn face(&self) -> &'static str {
         use rand::seq::SliceRandom;
         let variants = self.face_variants();
-        variants
-            .choose(&mut rand::thread_rng())
+        // Filter to variants the UI font can actually draw; fall back to the
+        // full list only if a mood somehow has none clean (none currently do).
+        let renderable: Vec<&'static str> = variants
+            .iter()
             .copied()
-            .unwrap_or(variants[0])
+            .filter(|f| face_is_display_renderable(f))
+            .collect();
+        let pool: &[&'static str] = if renderable.is_empty() {
+            variants
+        } else {
+            &renderable
+        };
+        pool.choose(&mut rand::thread_rng())
+            .copied()
+            .unwrap_or(pool[0])
     }
 
     /// Every candidate status-line phrase for this mood, ported verbatim
@@ -654,6 +703,54 @@ mod tests {
         assert_eq!(Mood::Awake.face(), "(◕‿‿◕)");
         assert_eq!(Mood::Grateful.face(), "(^‿‿^)");
         assert_eq!(Mood::Broken.face(), "(☓‿‿☓)");
+    }
+
+    const ALL_MOODS: &[Mood] = &[
+        Mood::LookR, Mood::LookL, Mood::LookRHappy, Mood::LookLHappy,
+        Mood::Sleep, Mood::Awake, Mood::Bored, Mood::Intense, Mood::Cool,
+        Mood::Happy, Mood::Excited, Mood::Grateful, Mood::Motivated,
+        Mood::Demotivated, Mood::Smart, Mood::Lonely, Mood::Sad, Mood::Angry,
+        Mood::Friend, Mood::Broken, Mood::Upload,
+    ];
+
+    #[test]
+    fn test_every_mood_has_a_renderable_variant() {
+        // If any mood lost all its font-clean variants, face() would be forced
+        // to fall back to a tofu/blocky one -- the exact bug this guards.
+        for m in ALL_MOODS {
+            assert!(
+                m.face_variants().iter().any(|f| face_is_display_renderable(f)),
+                "{m:?} has no display-renderable face variant"
+            );
+        }
+    }
+
+    #[test]
+    fn test_face_only_returns_renderable_variants() {
+        // face() must never hand the panel a variant with a glyph the UI font
+        // can't draw (the CJK/Hangul/Kannada/full-width "weird face" set).
+        for m in ALL_MOODS {
+            for _ in 0..50 {
+                assert!(
+                    face_is_display_renderable(m.face()),
+                    "{m:?}.face() returned an unrenderable variant"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_display_renderable_rejects_known_bad_glyphs() {
+        // The specific variants that rendered blocky/blank on hardware.
+        assert!(!face_is_display_renderable("(단__단)")); // Hangul
+        assert!(!face_is_display_renderable("(°ロ°)")); // Katakana
+        assert!(!face_is_display_renderable("(ಥ﹏ಥ)")); // Kannada + vertical form
+        assert!(!face_is_display_renderable("(￣ヘ￣)")); // full-width + Katakana
+        // ...while the clean upstream variants stay allowed.
+        assert!(face_is_display_renderable("(⌐■_■)"));
+        assert!(face_is_display_renderable("( ⚆_⚆)"));
+        assert!(face_is_display_renderable("(°▃▃°)"));
+        assert!(face_is_display_renderable("(ب__ب)")); // Arabic beh IS in DejaVu
     }
 
     #[test]

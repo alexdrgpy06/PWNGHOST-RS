@@ -194,23 +194,45 @@ fn closest_peer_face_and_line(peers: &[pwncore::Peer]) -> Option<(String, String
 /// the real mood face cached from the last epoch tick) because they carry
 /// meaning the scan animation must not paint over.
 fn animated_face(
-    _mood: pwncore::Mood,
+    mood: pwncore::Mood,
     base_face: &'static str,
-    _tick: u64,
-    _good_mood: bool,
+    tick: u64,
+    good_mood: bool,
 ) -> &'static str {
-    // Calm / stock-pwnagotchi display behavior (chosen by the user after the
-    // per-tick fps=1 animation produced too much ghosting + full-refresh
-    // flashing on the real e-ink panel). The face is NOT animated every display
-    // tick. It changes only when the agent's epoch/mood changes -- and
-    // `personality::compute_mood` already alternates LookR/LookL per epoch and
-    // swaps in the event faces (Intense/Happy/Sad/Friend/Sleep/...) -- so the
-    // gaze shifts slowly, once per cycle, instead of every second. With the face
-    // static between epochs, the per-second display tick sees no change and
-    // skips the physical refresh (see the dirty-tracking in the main loop), so
-    // the panel stays calm: minimal partial refreshes -> minimal ghosting, and
-    // the ghost-clearing full refresh is needed only rarely.
-    base_face
+    use pwncore::Mood::*;
+    // Real pwnagotchi's `ui/view.py` `wait()` loop alternates the gaze
+    // LOOK_R <-> LOOK_L roughly every second while idling in recon (its 10
+    // steps over the recon window at `ui.fps=1`), using the *_HAPPY variants
+    // when the agent is in a good mood. That per-second gaze shift is the main
+    // thing that makes the idle screen feel alive. We animate the same way,
+    // once per ~1s display tick.
+    //
+    // This was previously stubbed to `base_face` (a static gaze) to dodge
+    // e-ink ghosting -- but that ghosting came from the *wrong* panel driver
+    // (the epd-waveshare V2 waveform sequence run on V4 silicon), not the
+    // animation itself. Now that the byte-for-byte-correct V4 driver
+    // (`ui_display::epd_v4`) is wired in -- the exact `displayPartial` sequence
+    // real pwnagotchi uses, which animates cleanly at fps=1 -- restoring the
+    // animation matches upstream's on-panel behavior instead of reproducing the
+    // old ghosting.
+    //
+    // Only the neutral idle-recon gaze animates. Every other mood -- a capture
+    // (Happy/Excited/Grateful), an attack (Intense/Cool), Sad/Angry/Lonely/
+    // Bored, uploading, a friend greeting, sleeping -- carries real meaning and
+    // is returned unchanged so the scan animation never paints over it.
+    match mood {
+        LookR | LookL | LookRHappy | LookLHappy => {
+            let look_right = tick % 2 == 0;
+            match (look_right, good_mood) {
+                (true, false) => LookR,
+                (false, false) => LookL,
+                (true, true) => LookRHappy,
+                (false, true) => LookLHappy,
+            }
+            .face()
+        }
+        _ => base_face,
+    }
 }
 
 fn check_internet() -> bool {
@@ -1212,6 +1234,21 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                         was_online = online;
+                    }
+
+                    // Idle "muttering": while passively looking around in
+                    // recon (neutral LookR/LookL gaze), cycle the status line
+                    // through the looking-around pool each ~1s tick, matching
+                    // real pwnagotchi's `on_waiting`/`on_normal` ("...",
+                    // "Looking around ..."). Gated to the neutral gaze so it
+                    // never overwrites an event phrase -- a capture, an attack,
+                    // sad/angry/bored, a friend greeting -- which
+                    // `compute_mood`/`tick` set on real state changes.
+                    if matches!(
+                        agent.current_mood(),
+                        pwncore::Mood::LookR | pwncore::Mood::LookL
+                    ) {
+                        agent.set_phrase(pwncore::Mood::LookR.voice_line());
                     }
 
                     let uptime = format_uptime(agent.start.elapsed().as_secs());

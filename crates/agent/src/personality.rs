@@ -304,15 +304,15 @@ impl Personality {
         }
 
         match epoch.mode {
-            // Idle recon shows ONE fixed face. This used to alternate
-            // LookR/LookL by epoch parity to avoid a "frozen" look, but on the
-            // real e-ink panel the per-epoch gaze shift is exactly what leaves
-            // stacked ghost-eyes (the previous eye position never gets driven
-            // back to white on a partial refresh -- see docs/parity/
-            // STABILITY_SPEC.md D1, and the user's hardware photos). The user
-            // explicitly chose the calm/stock look over liveliness, so pin the
-            // idle face; genuine mood/event faces (Intense/Happy/Sad/...) still
-            // change on real state transitions, just not every epoch.
+            // Idle recon returns a single stable neutral gaze (LookR) as the
+            // *base* mood. The per-second "looking around" LOOK_R<->LOOK_L
+            // animation is applied downstream at display time by
+            // `pwnghost_rs::animated_face`, matching real pwnagotchi's
+            // `ui/view.py` `wait()` loop -- keeping it there (rather than
+            // alternating per epoch here) means the mood/state stays stable
+            // while the drawn face still moves every ~1s. Genuine mood/event
+            // faces (Intense/Happy/Sad/...) still come from real state
+            // transitions above and are shown unanimated.
             AgentMode::Recon => Mood::LookR,
             AgentMode::Attack => Mood::Intense,
             AgentMode::Hop => Mood::LookR,

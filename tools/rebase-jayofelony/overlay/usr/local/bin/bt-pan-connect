@@ -1,38 +1,60 @@
 #!/bin/bash
-# bt-pan-connect - Connect to Bluetooth PAN device
-# Usage: bt-pan-connect <MAC_ADDRESS>
+# bt-pan-connect - Connect to a phone's Bluetooth PAN (NAP) and route the
+# device's internet over it. Usage: bt-pan-connect <MAC_ADDRESS>
+#
+# Why this is more than "bluetoothctl connect": a plain `connect` only brings
+# up whatever default profile the phone last used (often A2DP/HFP, or nothing),
+# which does NOT create the bnep0 network interface that actually carries
+# internet. To consume a phone's tether the Pi must connect the phone's **NAP**
+# (Network Access Point) profile specifically -- BlueZ exposes that as
+# org.bluez.Network1.Connect("nap"), which is what creates bnep0. We do that
+# explicitly (with a bluetoothctl connect as a fallback), then bring the
+# interface up, get an address, and install a default route + DNS so traffic
+# actually flows over the tether.
 
 set -euo pipefail
 
-MAC="$1"
+MAC="${1:-}"
 if [[ -z "$MAC" ]]; then
     echo "Usage: $0 <MAC_ADDRESS>"
     exit 1
 fi
 
-# Normalize MAC
+# Normalize MAC to colon-separated uppercase (accept dash-separated too).
 MAC="${MAC//-/:}"
 MAC="${MAC^^}"
+DEV_PATH="/org/bluez/hci0/dev_${MAC//:/_}"
 
 echo "Connecting to Bluetooth PAN device: $MAC"
 
-# Pair and trust if not already
-bluetoothctl << EOF
+# Ensure the controller is powered and paired/trusted. NoInputNoOutput agent so
+# pairing can complete without an interactive prompt on the headless Pi.
+bluetoothctl <<EOF || true
 power on
 agent NoInputNoOutput
 default-agent
 pair $MAC
 trust $MAC
-connect $MAC
 EOF
 
-# Wait for connection
-sleep 2
+# Primary: connect the NAP profile via BlueZ D-Bus -- this is what actually
+# creates bnep0 for a phone-provided tether.
+nap_connect() {
+    dbus-send --system --dest=org.bluez --type=method_call --print-reply \
+        "$DEV_PATH" org.bluez.Network1.Connect string:nap >/dev/null 2>&1
+}
 
-# Find the bnep interface
-# shellcheck disable=SC2034  # $i is just a retry counter, unused by design
-for i in {1..10}; do
-    BNEP=$(ip link show | grep -i "bnep" | head -1 | awk -F': ' '{print $2}')
+if ! nap_connect; then
+    echo "NAP D-Bus connect failed, falling back to bluetoothctl connect"
+    bluetoothctl <<EOF || true
+connect $MAC
+EOF
+fi
+
+# Wait for the bnep interface to appear.
+BNEP=""
+for _ in {1..10}; do
+    BNEP=$(ip -o link show 2>/dev/null | awk -F': ' '/bnep/ {print $2; exit}')
     if [[ -n "$BNEP" ]]; then
         echo "Found PAN interface: $BNEP"
         break
@@ -45,11 +67,28 @@ if [[ -z "$BNEP" ]]; then
     exit 1
 fi
 
-# Bring up interface
+# Bring the interface up and get an address from the phone's DHCP server
+# (Android hands out 192.168.44.0/24, iOS 172.20.10.0/28).
 ip link set "$BNEP" up
+dhcpcd -4 "$BNEP" || dhclient "$BNEP" || true
 
-# Request DHCP
-dhcpcd "$BNEP" || true
+# Ensure the tether becomes a usable uplink: install a default route via the
+# phone's gateway if DHCP didn't already, and make sure DNS resolves. dhcpcd
+# usually does both, but a static/edge case where only an address was assigned
+# would otherwise leave the tether "connected but no internet".
+sleep 1
+GW=$(ip -4 route show dev "$BNEP" 2>/dev/null | awk '/proto/ {print $1; exit}' | cut -d/ -f1)
+if [[ -n "${GW:-}" ]]; then
+    # Derive the .1 gateway of the bnep subnet if no default route exists yet.
+    if ! ip route show default | grep -q "dev $BNEP"; then
+        PHONE_GW="${GW%.*}.1"
+        ip route add default via "$PHONE_GW" dev "$BNEP" metric 50 2>/dev/null || true
+        echo "Installed default route via $PHONE_GW dev $BNEP (metric 50)"
+    fi
+fi
+if ! grep -q nameserver /etc/resolv.conf 2>/dev/null; then
+    echo "nameserver 1.1.1.1" >>/etc/resolv.conf || true
+fi
 
 echo "Bluetooth PAN connected on $BNEP"
 exit 0
