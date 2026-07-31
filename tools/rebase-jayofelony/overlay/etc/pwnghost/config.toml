@@ -79,7 +79,12 @@ display_type = "waveshare_v4"
 invert = true
 
 [ui.faces]
-png = false
+# Image faces (pwnagotchi custom-faces mod). png=true draws the per-mood PNGs
+# from image_dir (pwnachu / Pikachu theme, shipped in this overlay) instead of
+# the kaomoji text faces. Set png=false for the classic text faces. A missing
+# PNG for any mood falls back to the text face automatically.
+png = true
+image_dir = "/etc/pwnghost/custom-faces"
 position_x = 0
 position_y = 34
 
@@ -173,8 +178,10 @@ enabled = true
 # You must also, on the PHONE: pair the Pi, and turn ON "Bluetooth tethering"
 # (Android) / "Personal Hotspot" (iPhone). Then bt-pan-connect brings up bnep0
 # and routes the Pi's internet over it.
-# Uncomment and set your phone's Bluetooth MAC to enable tethering:
-# mac = "AA:BB:CC:DD:EE:FF"
+# Phone's Bluetooth MAC (from `bluetoothctl scan on` or the phone's BT settings).
+# Also turn ON "Bluetooth tethering" (Android) / "Personal Hotspot" (iOS) and
+# pair the Pi. bt-pan-connect then brings up bnep0 and routes internet over it.
+mac = "5C:3E:1B:CA:37:D7"
 # How often (in epochs) to re-check / re-establish the tether.
 check_interval = 10
 

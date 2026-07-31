@@ -8,6 +8,7 @@ pub mod fonts;
 mod hardware;
 mod kaomoji_font_data;
 pub mod layout;
+mod png_faces;
 pub mod ttf;
 
 pub use driver::{DisplayConfig, DisplayDriver, DisplayRotation, DisplayType};
@@ -32,7 +33,11 @@ impl Display {
     pub fn new(config: DisplayConfig) -> Result<Self> {
         let driver = DisplayDriver::new(&config)?;
         let (width, height) = (config.width, config.height);
-        let layout = LayoutEngine::new(LayoutConfig::default());
+        let layout = LayoutEngine::new(LayoutConfig {
+            face_png: config.faces_png,
+            face_image_dir: config.faces_image_dir.clone(),
+            ..LayoutConfig::default()
+        });
 
         Ok(Self {
             driver: Mutex::new(driver),
@@ -66,12 +71,14 @@ impl Display {
         name: &str,
         status: &str,
         face: &str,
+        face_image: Option<&str>,
         handshakes: u32,
         total_handshakes: u32,
         level: u32,
         xp: u32,
         mode: &str,
         friend: Option<(&str, &str)>,
+        info: Option<&str>,
     ) -> Result<()> {
         let mut fb = self.framebuffer.lock().await;
         fb.fill(0);
@@ -87,12 +94,14 @@ impl Display {
             name,
             status,
             face,
+            face_image,
             handshakes,
             total_handshakes,
             level,
             xp,
             mode,
             friend,
+            info,
         )?;
 
         Ok(())

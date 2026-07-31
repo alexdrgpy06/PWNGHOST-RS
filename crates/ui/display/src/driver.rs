@@ -89,6 +89,13 @@ pub struct DisplayConfig {
     /// covers the face, text, and dividers uniformly. Default false (matches
     /// pwnagotchi's default).
     pub invert: bool,
+
+    /// Image-face mode: pwnagotchi's custom-faces mod (`ui.faces.png`). When
+    /// true, per-mood PNGs from `faces_image_dir` replace the kaomoji text
+    /// face (e.g. the pwnachu / Pikachu theme).
+    pub faces_png: bool,
+    /// Directory holding the per-mood face PNGs when `faces_png` is set.
+    pub faces_image_dir: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +141,8 @@ impl Default for DisplayConfig {
             pin_rst: 17,
             pin_pwr: 18,
             invert: false,
+            faces_png: false,
+            faces_image_dir: String::new(),
         }
     }
 }

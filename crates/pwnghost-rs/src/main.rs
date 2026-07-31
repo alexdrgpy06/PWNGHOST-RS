@@ -193,6 +193,28 @@ fn closest_peer_face_and_line(peers: &[pwncore::Peer]) -> Option<(String, String
 /// friend greeting, sleeping -- are returned unchanged (as `base_face`,
 /// the real mood face cached from the last epoch tick) because they carry
 /// meaning the scan animation must not paint over.
+/// The *effective* mood to draw on a given ~1s display tick: for the neutral
+/// idle-recon gaze this alternates LOOK_R <-> LOOK_L (happy variants in a good
+/// mood) so the eyes move every second like real pwnagotchi's `wait()` loop;
+/// every other mood is returned unchanged. Shared by the text-face path
+/// (`animated_face`) and the image-face path (custom-faces mod) so both animate
+/// identically.
+fn animated_mood(mood: pwncore::Mood, tick: u64, good_mood: bool) -> pwncore::Mood {
+    use pwncore::Mood::*;
+    match mood {
+        LookR | LookL | LookRHappy | LookLHappy => {
+            let look_right = tick % 2 == 0;
+            match (look_right, good_mood) {
+                (true, false) => LookR,
+                (false, false) => LookL,
+                (true, true) => LookRHappy,
+                (false, true) => LookLHappy,
+            }
+        }
+        other => other,
+    }
+}
+
 fn animated_face(
     mood: pwncore::Mood,
     base_face: &'static str,
@@ -221,16 +243,7 @@ fn animated_face(
     // Bored, uploading, a friend greeting, sleeping -- carries real meaning and
     // is returned unchanged so the scan animation never paints over it.
     match mood {
-        LookR | LookL | LookRHappy | LookLHappy => {
-            let look_right = tick % 2 == 0;
-            match (look_right, good_mood) {
-                (true, false) => LookR,
-                (false, false) => LookL,
-                (true, true) => LookRHappy,
-                (false, true) => LookLHappy,
-            }
-            .face()
-        }
+        LookR | LookL | LookRHappy | LookLHappy => animated_mood(mood, tick, good_mood).face(),
         _ => base_face,
     }
 }
@@ -241,6 +254,43 @@ fn check_internet() -> bool {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// CPU temperature in Celsius from the kernel thermal zone (Linux/Pi). Returns
+/// `None` off-device (e.g. the Windows dev host) or if the sysfs node is
+/// absent -- the info band then just omits the temp. Cheap: one small file
+/// read, only called on the ~1s display tick in image-face mode.
+fn read_cpu_temp_c() -> Option<f32> {
+    let raw = std::fs::read_to_string("/sys/class/thermal/thermal_zone0/temp").ok()?;
+    let milli: f32 = raw.trim().parse().ok()?;
+    Some(milli / 1000.0)
+}
+
+/// 1-minute CPU load average from `/proc/loadavg` (Linux/Pi). `None` off-device.
+fn read_loadavg1() -> Option<f32> {
+    let raw = std::fs::read_to_string("/proc/loadavg").ok()?;
+    raw.split_whitespace().next()?.parse().ok()
+}
+
+/// Used-memory percentage from `/proc/meminfo` (`(Total-Available)/Total`).
+/// `None` off-device or if the fields are absent.
+fn read_mem_percent() -> Option<f32> {
+    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total: Option<f32> = None;
+    let mut avail: Option<f32> = None;
+    for line in raw.lines() {
+        let mut it = line.split_whitespace();
+        match it.next() {
+            Some("MemTotal:") => total = it.next().and_then(|v| v.parse().ok()),
+            Some("MemAvailable:") => avail = it.next().and_then(|v| v.parse().ok()),
+            _ => {}
+        }
+    }
+    let (total, avail) = (total?, avail?);
+    if total <= 0.0 {
+        return None;
+    }
+    Some((total - avail) / total * 100.0)
 }
 
 #[tokio::main]
@@ -510,6 +560,8 @@ async fn main() -> anyhow::Result<()> {
                 &config.ui.display.display_type,
             ),
             invert: config.ui.display.invert,
+            faces_png: config.ui.faces.png,
+            faces_image_dir: config.ui.faces.image_dir.clone(),
             ..Default::default()
         };
         match Display::new(disp_cfg) {
@@ -1281,6 +1333,44 @@ async fn main() -> anyhow::Result<()> {
                         display_tick,
                         good_mood,
                     );
+                    // Image-face mode (custom-faces mod, e.g. pwnachu): the
+                    // per-mood PNG to draw instead of the text face, keyed off
+                    // the same animated (gaze-alternating) mood so the PNG eyes
+                    // move in lockstep with the text path.
+                    let face_image: Option<&'static str> = if config.ui.faces.png {
+                        Some(
+                            animated_mood(agent.current_mood(), display_tick, good_mood)
+                                .face_image_name(),
+                        )
+                    } else {
+                        None
+                    };
+                    // System-info block shown in the right column under the
+                    // voice text in image-face mode (like a memtemp/system
+                    // plugin's own UI element): CPU load, memory use, temp.
+                    // Newline-separated -> one short line each. Channel and
+                    // pwned count are deliberately omitted: they already show in
+                    // the top bar (CH) and bottom bar (PWND). Only built when
+                    // image faces are on.
+                    let info_line: Option<String> = if config.ui.faces.png {
+                        let mut lines: Vec<String> = Vec::new();
+                        if let Some(load) = read_loadavg1() {
+                            lines.push(format!("CPU {load:.2}"));
+                        }
+                        if let Some(mem) = read_mem_percent() {
+                            lines.push(format!("MEM {mem:.0}%"));
+                        }
+                        if let Some(t) = read_cpu_temp_c() {
+                            lines.push(format!("TMP {t:.0}C"));
+                        }
+                        if lines.is_empty() {
+                            None
+                        } else {
+                            Some(lines.join("\n"))
+                        }
+                    } else {
+                        None
+                    };
                     // Blinking name cursor, matching real pwnagotchi's
                     // `_refresh_handler` trailing block that toggles at fps
                     // -- a small always-moving element so the screen never
@@ -1342,6 +1432,7 @@ async fn main() -> anyhow::Result<()> {
                             &name,
                             &phrase,
                             face,
+                            face_image,
                             agent.epoch_tracker.current.handshakes_this_epoch,
                             stats.handshakes,
                             stats.level,
@@ -1350,6 +1441,7 @@ async fn main() -> anyhow::Result<()> {
                             friend
                                 .as_ref()
                                 .map(|(face, line)| (face.as_str(), line.as_str())),
+                            info_line.as_deref(),
                         ),
                     )
                     .await;

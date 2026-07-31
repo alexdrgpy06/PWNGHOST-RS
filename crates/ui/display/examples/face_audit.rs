@@ -51,7 +51,7 @@ fn main() {
             engine
                 .draw_pwnagotchi_frame(
                     &mut buf, w, h, 6, 20, "00:22:36", "pwnghost",
-                    "Looking around ...", face, 0, 0, 3, 150, "AUTO", None,
+                    "Looking around ...", face, None, 0, 0, 3, 150, "AUTO", None, None,
                 )
                 .unwrap();
             let (ow, oh) = (w * SCALE, h * SCALE);
@@ -87,7 +87,7 @@ fn main() {
         engine
             .draw_pwnagotchi_frame(
                 &mut buf, w, h, 6, 20, "00:22:36", "pwnghost",
-                "Looking around ...", face, 0, 0, 3, 150, "AUTO", None,
+                "Looking around ...", face, None, 0, 0, 3, 150, "AUTO", None, None,
             )
             .unwrap();
         let (ow, oh) = (w * SCALE, h * SCALE);

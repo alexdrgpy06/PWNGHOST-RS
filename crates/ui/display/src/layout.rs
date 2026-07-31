@@ -4,6 +4,7 @@
 //! framebuffer using `embedded-graphics` and its built-in ASCII fonts.
 
 use crate::fonts;
+use crate::png_faces;
 use crate::ttf::{self, TtfStyle};
 use anyhow::Result;
 use embedded_graphics::{
@@ -80,6 +81,12 @@ pub struct LayoutConfig {
     pub shakes_x: i32,
     pub shakes_y: i32,
     pub font_size: u32,
+    /// Image-face mode (pwnagotchi's custom-faces mod, `ui.faces.png`). When
+    /// true and a matching `<face_image_dir>/<MOOD>.png` exists, the centered
+    /// PNG face replaces the kaomoji text face.
+    pub face_png: bool,
+    /// Directory holding the per-mood face PNGs (e.g. the pwnachu theme).
+    pub face_image_dir: String,
 }
 
 impl Default for LayoutConfig {
@@ -114,6 +121,8 @@ impl Default for LayoutConfig {
             mode_x: 225,
             mode_y: 109,
             font_size: 12,
+            face_png: false,
+            face_image_dir: String::new(),
         }
     }
 }
@@ -214,12 +223,14 @@ impl LayoutEngine {
         name: &str,
         status: &str,
         face: &str,
+        face_image: Option<&str>,
         handshakes: u32,
         total_handshakes: u32,
         _level: u32,
         _xp: u32,
         mode: &str,
         friend: Option<(&str, &str)>,
+        info: Option<&str>,
     ) -> Result<()> {
         let mut fb = FrameBuffer::new(buffer, width, height);
         let line_style = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
@@ -250,7 +261,7 @@ impl LayoutEngine {
         // Divider between the top info row and the name/status/face section
         draw_horizontal_divider(&mut fb, width, self.config.line1_y, line_style);
 
-        // Name and status using DejaVu TTF
+        // Name (always shown, just below the top divider).
         draw_ttf_line(
             &mut fb,
             &format!("{name}>"),
@@ -259,30 +270,88 @@ impl LayoutEngine {
             UI_TEXT_PX,
             TtfStyle::Bold,
         );
-        for (i, line) in wrap_status_text(status, self.config.status_max_chars)
-            .into_iter()
-            .take(2)
-            .enumerate()
-        {
+
+        // Two arrangements:
+        //  * Image-face mode (custom-faces mod, e.g. pwnachu): the per-mood PNG
+        //    sits on the LEFT below the name, the voice/status text runs down
+        //    the RIGHT column beside it, and an optional info band (temp,
+        //    pwned count, ...) sits below the face. Requested layout.
+        //  * Text mode: faithful pwnagotchi layout -- status top-right, kaomoji
+        //    face centered.
+        let png_name = if self.config.face_png { face_image } else { None };
+        let png_dims = png_name
+            .and_then(|n| png_faces::face_dimensions(&self.config.face_image_dir, n));
+
+        if let (Some(name), Some((fw, _fh))) = (png_name, png_dims) {
+            // Face image on the left, below the name. Scale it up to fill most
+            // of the left column height (between the top divider and line2)
+            // while leaving a usable right column for the voice + system info.
+            let face_x = 1i32;
+            let face_y = self.config.name_y + UI_TEXT_PX as i32;
+            let avail_h = (self.config.line2_y - face_y - 1).max(1) as f32;
+            // Target ~62% of the width for the face so ~90px stays for the
+            // right column; also cap by available height so it never overruns.
+            let target_w = (width as f32 * 0.62) / fw as f32;
+            let target_h = avail_h / fw as f32; // (fh ~= fw here for square art)
+            let scale = target_w.min(target_h).clamp(1.0, 2.5);
+            let (dw, _dh) = png_faces::blit_face_at(
+                &self.config.face_image_dir,
+                name,
+                face_x,
+                face_y,
+                scale,
+                |x, y| fb.set_pixel(x, y, true),
+            )
+            .unwrap_or((0, 0));
+
+            // Right column: voice/status text on top, then system info
+            // (CPU / MEM / TEMP, supplied by the caller as newline-separated
+            // lines) stacked below it -- like a plugin's own UI element.
+            // Channel and pwned count are intentionally NOT repeated here:
+            // they already live in the top bar (CH) and bottom bar (PWND).
+            let col_x = face_x + dw as i32 + 5;
+            let right_chars = (((width as i32 - col_x) / 6).max(5)) as usize;
+            let line_h = UI_TEXT_PX as i32 + 2;
+            let mut row_y = face_y;
+            for line in wrap_status_text(status, right_chars).into_iter().take(3) {
+                draw_ttf_line(&mut fb, &line, col_x, row_y, UI_TEXT_PX, TtfStyle::Bold);
+                row_y += line_h;
+            }
+            if let Some(info) = info {
+                row_y += 3; // small gap between voice and the stats block
+                for line in info.lines() {
+                    if row_y > self.config.line2_y - UI_TEXT_PX as i32 {
+                        break;
+                    }
+                    draw_ttf_line(&mut fb, line, col_x, row_y, UI_TEXT_PX, TtfStyle::Bold);
+                    row_y += line_h;
+                }
+            }
+        } else {
+            // Text mode: status top-right, kaomoji face centered (35pt).
+            for (i, line) in wrap_status_text(status, self.config.status_max_chars)
+                .into_iter()
+                .take(2)
+                .enumerate()
+            {
+                draw_ttf_line(
+                    &mut fb,
+                    &line,
+                    self.config.status_x,
+                    self.config.status_y + i as i32 * (UI_TEXT_PX as i32 + 1),
+                    UI_TEXT_PX,
+                    TtfStyle::Bold,
+                );
+            }
             draw_ttf_line(
                 &mut fb,
-                &line,
-                self.config.status_x,
-                self.config.status_y + i as i32 * (UI_TEXT_PX as i32 + 1),
-                UI_TEXT_PX,
+                face,
+                self.config.face_x,
+                self.config.face_y,
+                self.config.face_size,
                 TtfStyle::Bold,
             );
         }
-
-        // Face. Real pwnagotchi renders this as DejaVuSansMono-Bold at 35pt
-        draw_ttf_line(
-            &mut fb,
-            face,
-            self.config.face_x,
-            self.config.face_y,
-            self.config.face_size,
-            TtfStyle::Bold,
-        );
 
         // Closest mesh friend, if any
         if let Some((friend_face, friend_line)) = friend {
@@ -850,11 +919,13 @@ mod tests {
                 "pwn",
                 "hello",
                 "(◕‿‿◕)",
+                None,
                 1,
                 5,
                 2,
                 150,
                 "AUTO",
+                None,
                 None,
             )
             .unwrap();
@@ -894,11 +965,13 @@ mod tests {
                 "pwn",
                 "",
                 "",
+                None,
                 0,
                 0,
                 0,
                 0,
                 "AUTO",
+                None,
                 None,
             )
             .unwrap();
@@ -936,12 +1009,14 @@ mod tests {
                 "pwn",
                 "",
                 "",
+                None,
                 0,
                 0,
                 0,
                 0,
                 "AUTO",
                 Some(("(♥‿‿♥)", "|||| buddy 2 (5)")),
+                None,
             )
             .unwrap();
 
@@ -973,12 +1048,14 @@ mod tests {
                 "pwn",
                 "",
                 "",
+                None,
                 0,
                 0,
                 0,
                 0,
                 "AUTO",
                 Some(("(♥‿‿♥)", "|||| buddy 2 (5)")),
+                None,
             )
             .unwrap();
 
@@ -1013,11 +1090,13 @@ mod tests {
                 "pwn",
                 "",
                 "(◕‿‿◕)",
+                None,
                 0,
                 0,
                 0,
                 0,
                 "AUTO",
+                None,
                 None,
             )
             .unwrap();

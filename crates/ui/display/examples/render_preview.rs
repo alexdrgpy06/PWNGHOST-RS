@@ -24,8 +24,8 @@ fn main() {
         }
         engine
             .draw_pwnagotchi_frame(
-                &mut buf, w, h, 6, 20, "00:22:36", "pwnghost", status, face, 0, 0, 3, 150, "AUTO",
-                None,
+                &mut buf, w, h, 6, 20, "00:22:36", "pwnghost", status, face, None, 0, 0, 3, 150, "AUTO",
+                None, None,
             )
             .unwrap();
         let (ow, oh) = (w * SCALE, h * SCALE);

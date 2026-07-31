@@ -398,6 +398,36 @@ impl Mood {
             .unwrap_or(pool[0])
     }
 
+    /// Canonical upstream face-key name for this mood, e.g. `LOOK_R`, `COOL`,
+    /// `SAD`. Matches the PNG filenames used by pwnagotchi custom-face themes
+    /// (and the `[ui.faces]` keys in `defaults.toml`), so image-face mode can
+    /// resolve `<image_dir>/<name>.png` for the current mood.
+    pub fn face_image_name(&self) -> &'static str {
+        match self {
+            Mood::LookR => "LOOK_R",
+            Mood::LookL => "LOOK_L",
+            Mood::LookRHappy => "LOOK_R_HAPPY",
+            Mood::LookLHappy => "LOOK_L_HAPPY",
+            Mood::Sleep => "SLEEP",
+            Mood::Awake => "AWAKE",
+            Mood::Bored => "BORED",
+            Mood::Intense => "INTENSE",
+            Mood::Cool => "COOL",
+            Mood::Happy => "HAPPY",
+            Mood::Excited => "EXCITED",
+            Mood::Grateful => "GRATEFUL",
+            Mood::Motivated => "MOTIVATED",
+            Mood::Demotivated => "DEMOTIVATED",
+            Mood::Smart => "SMART",
+            Mood::Lonely => "LONELY",
+            Mood::Sad => "SAD",
+            Mood::Angry => "ANGRY",
+            Mood::Friend => "FRIEND",
+            Mood::Broken => "BROKEN",
+            Mood::Upload => "UPLOAD",
+        }
+    }
+
     /// Every candidate status-line phrase for this mood, ported verbatim
     /// (English source strings, not the gettext-wrapped originals -- this
     /// project has no i18n layer) from real jayofelony/pwnagotchi's

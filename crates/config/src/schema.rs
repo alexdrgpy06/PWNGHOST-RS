@@ -765,6 +765,14 @@ pub struct FacesConfig {
     #[serde(default = "default_faces_position_y")]
     pub position_y: i32,
 
+    /// Directory holding per-mood face PNGs when `png = true` (pwnagotchi's
+    /// custom-faces mod, e.g. the pwnachu / Pikachu theme). Files are named by
+    /// upstream face key: `LOOK_R.png`, `COOL.png`, `SAD.png`, ... (see
+    /// `pwncore::Mood::face_image_name`). Empty disables image faces even if
+    /// `png = true`.
+    #[serde(default)]
+    pub image_dir: String,
+
     #[serde(skip)]
     pub face_paths: HashMap<String, String>,
 }
@@ -786,6 +794,7 @@ impl Default for FacesConfig {
             // Previously 16, which rendered the face noticeably higher
             // than the original.
             position_y: 34,
+            image_dir: String::new(),
             face_paths: HashMap::new(),
         }
     }
