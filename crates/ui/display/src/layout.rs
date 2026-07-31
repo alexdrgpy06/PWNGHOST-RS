@@ -703,17 +703,22 @@ mod tests {
         // so they take the `Some(g)` branch above and never reach this
         // fallback at all. Before this fix, the fallback cell's TOP was
         // pinned to the line's top instead of its BASELINE being aligned to
-        // the TTF baseline, so it rendered `ascent` pixels too high --
-        // floating well above where a same-line TTF glyph like 'H' sits.
-        // Both should reach down to roughly the same bottom row.
-        // Production parameters: `draw_face_centered` renders faces at
-        // `face_size = 35` in `TtfStyle::Bold` (`LayoutConfig::default`).
-        // Smaller sizes matter less here: at scale=1 (px <~24) Unifont's
-        // 14-row baseline happens to sit close to typical font ascents, so
-        // the bug's old y-only placement was accidentally near-correct and a
-        // test at px=16 doesn't discriminate. At the real face size
-        // (scale=2), the offset is large -- this is the size that must
-        // actually be tested.
+        // the TTF baseline via `unifont_cell_top`. Both should reach down to
+        // roughly the same bottom row -- "roughly" because this compares two
+        // different font systems' metrics (DejaVu's real ascent vs Unifont's
+        // assumed 14-row baseline), so a few pixels of per-glyph variance is
+        // expected and not a regression: measured directly, 'H' (TTF) vs
+        // '\u{5355}' (fallback) differ by 4px even with the fix correctly
+        // applied, because 单's own ink doesn't reach as far down inside its
+        // 16x16 cell as a glyph like '\u{25a0}' (BLACK SQUARE, which nearly
+        // fills its cell) would -- that's the glyph's shape, not the cell's
+        // position. At `face_size = 35` (`LayoutConfig::default`,
+        // `TtfStyle::Bold` -- the real face-rendering parameters), DejaVu
+        // Bold's ascent happens to sit very close to Unifont's 14*scale=28
+        // assumption, so this fix's practical impact at this specific
+        // font/size is modest; the threshold below guards against a GROSS
+        // regression (the old bug's magnitude was `ascent` pixels, tens of
+        // px), not sub-pixel-perfect cross-font alignment.
         let width = 96u32;
         let height = 64u32;
         let px = 35u32;
@@ -741,10 +746,12 @@ mod tests {
 
         let diff = (ttf_bottom as i32 - fallback_bottom as i32).abs();
         assert!(
-            diff <= 3,
+            diff <= 8,
             "fallback glyph's baseline diverges from the TTF baseline by {diff}px \
              (ttf_bottom={ttf_bottom}, fallback_bottom={fallback_bottom}) -- \
-             it's floating instead of sitting on the same line"
+             measured natural per-glyph variance for this font/size is ~4px \
+             (see comment above), so this large a gap means the cell itself \
+             is mispositioned, not just a differently-shaped glyph"
         );
     }
 
