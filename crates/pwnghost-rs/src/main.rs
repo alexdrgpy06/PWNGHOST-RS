@@ -193,59 +193,31 @@ fn closest_peer_face_and_line(peers: &[pwncore::Peer]) -> Option<(String, String
 /// friend greeting, sleeping -- are returned unchanged (as `base_face`,
 /// the real mood face cached from the last epoch tick) because they carry
 /// meaning the scan animation must not paint over.
-/// The *effective* mood to draw on a given ~1s display tick: for the neutral
-/// idle-recon gaze this alternates LOOK_R <-> LOOK_L (happy variants in a good
-/// mood) so the eyes move every second like real pwnagotchi's `wait()` loop;
-/// every other mood is returned unchanged. Shared by the text-face path
-/// (`animated_face`) and the image-face path (custom-faces mod) so both animate
-/// identically.
-fn animated_mood(mood: pwncore::Mood, tick: u64, good_mood: bool) -> pwncore::Mood {
-    use pwncore::Mood::*;
-    match mood {
-        LookR | LookL | LookRHappy | LookLHappy => {
-            let look_right = tick % 2 == 0;
-            match (look_right, good_mood) {
-                (true, false) => LookR,
-                (false, false) => LookL,
-                (true, true) => LookRHappy,
-                (false, true) => LookLHappy,
-            }
-        }
-        other => other,
-    }
+/// The mood to draw for the current frame. Deliberately does NOT animate the
+/// gaze per display tick: real pwnagotchi on an e-ink panel runs `ui.fps = 0`,
+/// which only redraws on major state changes (its own startup logs even warn
+/// "ui.fps is 0, the display will only update for major changes"). The
+/// per-second LOOK_R<->LOOK_L animation this used to do refreshed the panel
+/// every second, which on real hardware reads as constant flashing/"going too
+/// hard" and accelerates e-ink wear/ghosting -- not what the stock unit does.
+/// The face now changes only when the agent's mood/state actually changes
+/// (an epoch's gaze, an attack, a capture, a mood shift), so the display stays
+/// calm and event-driven; liveliness comes from the device actually doing
+/// things, not from cosmetic per-tick animation.
+fn animated_mood(mood: pwncore::Mood, _tick: u64, _good_mood: bool) -> pwncore::Mood {
+    mood
 }
 
 fn animated_face(
-    mood: pwncore::Mood,
+    _mood: pwncore::Mood,
     base_face: &'static str,
-    tick: u64,
-    good_mood: bool,
+    _tick: u64,
+    _good_mood: bool,
 ) -> &'static str {
-    use pwncore::Mood::*;
-    // Real pwnagotchi's `ui/view.py` `wait()` loop alternates the gaze
-    // LOOK_R <-> LOOK_L roughly every second while idling in recon (its 10
-    // steps over the recon window at `ui.fps=1`), using the *_HAPPY variants
-    // when the agent is in a good mood. That per-second gaze shift is the main
-    // thing that makes the idle screen feel alive. We animate the same way,
-    // once per ~1s display tick.
-    //
-    // This was previously stubbed to `base_face` (a static gaze) to dodge
-    // e-ink ghosting -- but that ghosting came from the *wrong* panel driver
-    // (the epd-waveshare V2 waveform sequence run on V4 silicon), not the
-    // animation itself. Now that the byte-for-byte-correct V4 driver
-    // (`ui_display::epd_v4`) is wired in -- the exact `displayPartial` sequence
-    // real pwnagotchi uses, which animates cleanly at fps=1 -- restoring the
-    // animation matches upstream's on-panel behavior instead of reproducing the
-    // old ghosting.
-    //
-    // Only the neutral idle-recon gaze animates. Every other mood -- a capture
-    // (Happy/Excited/Grateful), an attack (Intense/Cool), Sad/Angry/Lonely/
-    // Bored, uploading, a friend greeting, sleeping -- carries real meaning and
-    // is returned unchanged so the scan animation never paints over it.
-    match mood {
-        LookR | LookL | LookRHappy | LookLHappy => animated_mood(mood, tick, good_mood).face(),
-        _ => base_face,
-    }
+    // Event-driven, calm (see `animated_mood`): draw the mood's current face
+    // unchanged. `base_face` is the face cached from the last agent tick, which
+    // only changes on a real mood/state transition.
+    base_face
 }
 
 fn check_internet() -> bool {
@@ -1288,21 +1260,12 @@ async fn main() -> anyhow::Result<()> {
                         was_online = online;
                     }
 
-                    // Idle "muttering": while passively looking around in
-                    // recon (neutral LookR/LookL gaze), cycle the status line
-                    // through the looking-around pool each ~1s tick, matching
-                    // real pwnagotchi's `on_waiting`/`on_normal` ("...",
-                    // "Looking around ..."). Gated to the neutral gaze so it
-                    // never overwrites an event phrase -- a capture, an attack,
-                    // sad/angry/bored, a friend greeting -- which
-                    // `compute_mood`/`tick` set on real state changes.
-                    if matches!(
-                        agent.current_mood(),
-                        pwncore::Mood::LookR | pwncore::Mood::LookL
-                    ) {
-                        agent.set_phrase(pwncore::Mood::LookR.voice_line());
-                    }
-
+                    // NOTE: no per-tick status "muttering" here. Re-rolling the
+                    // phrase every second forced a panel refresh every second
+                    // (the "looping too hard on looking around" the stock unit
+                    // never does at ui.fps=0). The status line changes only when
+                    // the agent sets a new phrase on a real event (mood shift,
+                    // deauth/assoc, capture) -- calm and event-driven.
                     let uptime = format_uptime(agent.start.elapsed().as_secs());
                     let stats = agent.personality.stats();
                     let phrase = agent.current_phrase().to_string();

@@ -472,13 +472,22 @@ impl Agent {
             }
         }
 
-        // No actionable target on this channel right now: hop when this
-        // epoch's recon window has elapsed, otherwise stay and keep watching.
-        let hop_time = self.personality.calc_hop_time(epoch) as u32;
-        if hop_time > 0 && epoch.duration().num_seconds() as u32 >= hop_time {
-            return AgentAction::Hop(Self::next_channel(self.current_channel));
-        }
-        AgentAction::Stay
+        // No actionable target on this channel this epoch: hop to the next
+        // channel to keep sweeping.
+        //
+        // This used to be gated on `epoch.duration() >= hop_time`, meaning
+        // "stay until this channel's recon window elapses." But every agent
+        // tick advances to a brand-new epoch (see `Agent::tick` ->
+        // `EpochTracker::advance`), so `epoch.duration()` was always ~0 at the
+        // point this ran and the check never fired. The agent therefore hopped
+        // only while totally blind (`blind_epochs >= 2` above); the moment it
+        // landed on a channel with *any* visible AP, `aps_found > 0` reset the
+        // blind counter and it stayed on that channel forever -- the "stuck on
+        // CH06, never levels" behavior seen on hardware. Each tick is already a
+        // full `epoch_duration`-second dwell, so hopping here gives a proper
+        // round-robin channel sweep (~epoch_duration per channel), which is
+        // also what surfaces new APs/clients on every channel for targeting.
+        AgentAction::Hop(Self::next_channel(self.current_channel))
     }
 
     /// Find best target AP on current channel. `requires_clients` gates
