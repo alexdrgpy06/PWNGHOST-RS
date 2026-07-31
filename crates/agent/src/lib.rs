@@ -132,6 +132,15 @@ impl Agent {
         }
     }
 
+    /// Replace the healer with one built from an explicit config.
+    ///
+    /// Exists so the binary can honour the boot-partition switch for the
+    /// SoftRecover interface rebuild without threading a full config struct
+    /// through `Agent::new`. Call before `start()`.
+    pub fn set_healing_config(&mut self, config: HealingConfig) {
+        self.healer = Healer::with_config(config);
+    }
+
     pub fn start(&mut self) {
         self.running = true;
         self.healer.reset();
@@ -255,9 +264,9 @@ impl Agent {
                         self.healer.active_layer()
                     );
                 }
-                HealingAction::PowerCycleGpio => {
-                    error!(
-                        "Healer: Power-cycling WiFi chip (layer {:?})",
+                HealingAction::RebuildInterface => {
+                    warn!(
+                        "Healer: Rebuilding WiFi monitor interface (SoftRecover, layer {:?})",
                         self.healer.active_layer()
                     );
                 }

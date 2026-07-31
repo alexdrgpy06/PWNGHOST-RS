@@ -40,6 +40,7 @@ pub mod detect;
 pub mod gpio;
 pub mod keepalive;
 pub mod monitor;
+pub mod recovery;
 
 /// Legacy CoderFX binary-patch engine. Unused by default -- see module docs
 /// on `patch` and `manifest` for why, and where the real fix lives instead.

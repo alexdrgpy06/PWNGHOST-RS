@@ -714,6 +714,12 @@ pub struct DisplayUiConfig {
 
     #[serde(default = "default_display_type")]
     pub display_type: String,
+
+    /// Invert the panel to a black background with white text/faces, matching
+    /// pwnagotchi's own `ui.invert`. Default false (white background), same as
+    /// pwnagotchi's default.
+    #[serde(default)]
+    pub invert: bool,
 }
 
 fn default_rotation() -> u16 {
@@ -729,6 +735,7 @@ impl Default for DisplayUiConfig {
             enabled: true,
             rotation: default_rotation(),
             display_type: default_display_type(),
+            invert: false,
         }
     }
 }

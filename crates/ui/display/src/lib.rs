@@ -1,6 +1,8 @@
 //! E-ink display driver for PWNGHOST-RS
 
 pub mod driver;
+#[cfg(feature = "hardware")]
+mod epd_v4;
 pub mod fonts;
 #[cfg(feature = "hardware")]
 mod hardware;

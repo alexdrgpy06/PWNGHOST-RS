@@ -10,11 +10,13 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::signal;
 use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 use ui::display::Display;
 use ui::web::api::WebhookRequest;
 use ui::web::WebServer;
+
+mod bootcfg;
 
 /// Minimal `sd_notify(3)` client.
 ///
@@ -324,6 +326,21 @@ async fn main() -> anyhow::Result<()> {
 
     info!("Starting PWNGHOST-RS v{}", env!("CARGO_PKG_VERSION"));
 
+    // Boot-partition control file + breadcrumb trail. Read first, before any
+    // subsystem is touched, so the switches are in effect for everything below
+    // and the trail records how far we get even if the box hangs hard.
+    bootcfg::begin_trail();
+    bootcfg::breadcrumb(&format!("start: pwnghost-rs v{}", env!("CARGO_PKG_VERSION")));
+    let boot_cfg = bootcfg::BootCfg::load();
+    info!(
+        "Boot config: display={} fw_monitor={} healer_rebuild={}",
+        boot_cfg.display, boot_cfg.fw_monitor, boot_cfg.healer_rebuild
+    );
+    bootcfg::breadcrumb(&format!(
+        "bootcfg: display={} fw_monitor={} healer_rebuild={}",
+        boot_cfg.display, boot_cfg.fw_monitor, boot_cfg.healer_rebuild
+    ));
+
     // Persistent unit identity (Workstream D1): generated once, on first
     // boot, and reused forever after -- gives this unit a stable
     // fingerprint independent of its MAC address, and something a future
@@ -342,8 +359,25 @@ async fn main() -> anyhow::Result<()> {
         apply_on_first_boot(&PathBuf::from("/lib/firmware/brcm")).await?;
     }
 
-    // Initialize firmware monitor
-    // fw_patcher::run_monitor_task().await;
+    // Firmware crash monitor. OFF unless explicitly enabled on the boot
+    // partition -- see `bootcfg::BootCfg::fw_monitor` for why: this is not a
+    // filesystem poll despite its `firmware_dir` argument, it drives raw SDIO
+    // firmware-RAM transactions through the nexmon brcmfmac netlink interface,
+    // starting immediately at startup while `monstart` may still be creating
+    // the monitor interface.
+    if boot_cfg.fw_monitor {
+        warn!("Firmware crash monitor ENABLED via boot partition (raw SDIO access)");
+        bootcfg::breadcrumb("fw-monitor: enabled, spawning");
+        let fw_dir = PathBuf::from("/lib/firmware/brcm");
+        tokio::spawn(async move {
+            if let Err(e) = fw_patcher::run_monitor(&fw_dir).await {
+                warn!("Firmware crash monitor exited with error: {}", e);
+            }
+        });
+    } else {
+        info!("Firmware crash monitor disabled (default; set fw_monitor=1 in pwnghost.conf to enable)");
+    }
+    bootcfg::breadcrumb("fw-monitor: decided");
 
     // Capture pipeline directory: bettercap (Phase 1's capture backend --
     // replaces AngryOxide, which cannot capture on this hardware at all;
@@ -395,6 +429,9 @@ async fn main() -> anyhow::Result<()> {
     // bootstrap so the poll loop can detect an offline->online transition and
     // re-run `bootstrap_cmd` (re-enabling recon) exactly once per reconnect.
     let mut bettercap_reachable;
+    // Latched once bettercap has answered anything at all. Gates crash
+    // accounting so pre-first-contact startup noise can't drive the healer.
+    let mut bettercap_ever_reachable;
     {
         let mut last_err = None;
         for attempt in 1..=10u32 {
@@ -416,6 +453,10 @@ async fn main() -> anyhow::Result<()> {
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
         }
         bettercap_reachable = last_err.is_none();
+        bettercap_ever_reachable = bettercap_reachable;
+        bootcfg::breadcrumb(&format!(
+            "bettercap: bootstrap finished (reachable={bettercap_reachable})"
+        ));
         if let Some(e) = last_err {
             warn!(
                 "bettercap bootstrap failed after 10 attempts, continuing anyway \
@@ -434,7 +475,8 @@ async fn main() -> anyhow::Result<()> {
     // healing, and the web UI are all independent of whether the e-ink panel
     // is working, and a device that's otherwise fully functional shouldn't
     // crash-loop just because its screen doesn't light up.
-    let mut display = if config.ui.display.enabled {
+    bootcfg::breadcrumb("display: constructing driver");
+    let mut display = if config.ui.display.enabled && boot_cfg.display {
         let disp_cfg = ui::display::DisplayConfig {
             rotation: match config.ui.display.rotation {
                 90 => ui::display::DisplayRotation::Rotate90,
@@ -445,6 +487,7 @@ async fn main() -> anyhow::Result<()> {
             display_type: ui::display::DisplayType::from_config_str(
                 &config.ui.display.display_type,
             ),
+            invert: config.ui.display.invert,
             ..Default::default()
         };
         match Display::new(disp_cfg) {
@@ -493,6 +536,16 @@ async fn main() -> anyhow::Result<()> {
 
     // Create agent
     let mut agent = Agent::new(agent::Personality::new(config.personality.clone().into()));
+    // Honour the boot-partition switch for the destructive SoftRecover layer.
+    // Default is off; enabling it requires editing pwnghost.conf on the boot
+    // partition. See `bootcfg::BootCfg::healer_rebuild`.
+    agent.set_healing_config(agent::HealingConfig {
+        enable_interface_rebuild: boot_cfg.healer_rebuild,
+        ..Default::default()
+    });
+    if boot_cfg.healer_rebuild {
+        warn!("Healer SoftRecover interface rebuild ENABLED via boot partition (unloads brcmfmac)");
+    }
     agent.capture_manager = Some(Arc::new(capture_manager));
     // Previously never consulted at all -- see `Agent::is_whitelisted`'s
     // doc comment for the real-world consequence this had.
@@ -601,6 +654,7 @@ async fn main() -> anyhow::Result<()> {
     // crash the whole agent. Check `journalctl -u pwnghost-rs` for the exact
     // error if the e-ink panel doesn't light up.
     if let Some(d) = display.as_ref() {
+        bootcfg::breadcrumb("display: init() entering (SPI/GPIO, BUSY-line poll)");
         if let Err(e) = d.init().await {
             error!(
                 "Display hardware init failed, continuing without a display: {:?}",
@@ -608,9 +662,13 @@ async fn main() -> anyhow::Result<()> {
             );
             display = None;
         }
+        bootcfg::breadcrumb("display: init() returned");
+    } else {
+        bootcfg::breadcrumb("display: skipped (disabled)");
     }
 
     // Main loop
+    bootcfg::breadcrumb("main loop: entering");
     info!("Entering main loop");
     agent.start();
 
@@ -689,6 +747,7 @@ async fn main() -> anyhow::Result<()> {
     // Tell systemd (Type=notify) that startup is complete, now that the
     // agent/AO/display/web are all initialized and we're about to enter the
     // main loop. No-op if not running under systemd.
+    bootcfg::breadcrumb("systemd: sending READY=1");
     if let Err(e) = sd_notify::ready() {
         warn!("sd_notify READY=1 failed: {}", e);
     }
@@ -721,6 +780,7 @@ async fn main() -> anyhow::Result<()> {
                         // anything in it and `decide()` could never
                         // escalate past `FwWatchdog`.
                         agent.report_alive();
+                        bettercap_ever_reachable = true;
                         // Recon self-heal: if bettercap was unreachable and has
                         // just come back (late start, or a `Restart=always`
                         // cycle after our initial bootstrap window), re-run the
@@ -769,14 +829,31 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Ok(Err(e)) => {
                         warn!("bettercap wifi_session poll failed: {}", e);
-                        agent.report_crash();
+                        // Only a failure AFTER bettercap has answered at least
+                        // once is evidence of a real fault. Before first
+                        // contact it just means bettercap is still starting:
+                        // it's a separate unit whose own ExecStartPre
+                        // (`monstart`) has to bring `wlan0mon` up first, and on
+                        // a Zero 2W that routinely outlasts our bootstrap
+                        // window. Counting those as crashes made the healer
+                        // escalate roughly a minute into EVERY boot, purely
+                        // from startup ordering -- see `HealingConfig::
+                        // enable_interface_rebuild` for what that escalation
+                        // then did to the board.
+                        if bettercap_ever_reachable {
+                            agent.report_crash();
+                        } else {
+                            debug!("bettercap has not answered yet; not counting as a crash");
+                        }
                         // Mark unreachable so the next successful poll re-runs
                         // the bootstrap and re-enables recon (see above).
                         bettercap_reachable = false;
                     }
                     Err(join_err) => {
                         warn!("bettercap wifi_session task panicked: {}", join_err);
-                        agent.report_crash();
+                        if bettercap_ever_reachable {
+                            agent.report_crash();
+                        }
                         bettercap_reachable = false;
                     }
                 }
@@ -1080,16 +1157,27 @@ async fn main() -> anyhow::Result<()> {
                             error!("Failed to soft-reset bettercap: {}", e);
                         }
                     }
-                    agent::HealingAction::PowerCycleGpio => {
-                        error!("Healer: Power cycling WiFi chip");
-                        // `fw_patcher::gpio` is always callable: it's a real
-                        // `rppal`-backed implementation when built with
-                        // `--features linux-gpio` (see this crate's
-                        // Cargo.toml), and a stub that logs+errors
-                        // otherwise, so this never needs a `#[cfg]` here.
-                        if let Err(e) = fw_patcher::gpio::power_cycle_wl_reg_on().await {
-                            error!("GPIO power-cycle failed: {}", e);
-                        }
+                    agent::HealingAction::RebuildInterface => {
+                        warn!("Healer: Executing SoftRecover interface rebuild");
+                        let iface = config.main.iface.clone();
+                        let bc = bc.clone();
+                        let staging = staging_dir.clone();
+                        let min_rssi = config.personality.min_rssi;
+                        tokio::spawn(async move {
+                            if let Err(e) = fw_patcher::recovery::rebuild_monitor_interface(&iface).await {
+                                error!("SoftRecover interface rebuild failed: {}", e);
+                            } else {
+                                info!("Interface rebuild complete; re-asserting bettercap bootstrap");
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    bc.run_command("wifi.recon off")?;
+                                    bc.run_command(&format!(
+                                        "set wifi.handshakes.file {}; set wifi.handshakes.aggregate false; set wifi.rssi.min {}; wifi.recon on",
+                                        staging.display(),
+                                        min_rssi
+                                    ))
+                                }).await;
+                            }
+                        });
                     }
                     agent::HealingAction::EnterSafeMode => {
                         error!("Healer: Entering safe mode");

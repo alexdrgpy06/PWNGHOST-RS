@@ -87,7 +87,7 @@ where
         epd.init(spi, delay)?;
         epd.clear(spi, delay, 0xFF)?;
         let blank = vec![0xFFu8; buffer_len()];
-        epd.display_part_base_image(spi, delay, &blank)?;
+        epd.display_base_image(spi, delay, &blank)?;
         Ok(epd)
     }
 
@@ -244,7 +244,15 @@ where
     /// image, from `new()` -- matches the real `WaveshareV4.initialize()`
     /// wrapper exactly (it also only ever calls this once, with a blank
     /// `Image.new('1', ..., 255)`, never with real content).
-    fn display_part_base_image<SPI: SpiDevice, DELAY: DelayNs>(
+    ///
+    /// `pub(crate)` because it doubles as this driver's ghost-clearing full
+    /// refresh: re-running it with the CURRENT frame both displays that frame
+    /// via a full (not partial) activation AND rewrites the `0x26` baseline
+    /// the partial-refresh waveform is computed against, so any ghost ink
+    /// accumulated under continuous partial refreshes is driven out. This is
+    /// the correct-for-V4-silicon equivalent of the periodic full refresh
+    /// `DisplayDriver::update` asks for on `partial == false`.
+    pub(crate) fn display_base_image<SPI: SpiDevice, DELAY: DelayNs>(
         &mut self,
         spi: &mut SPI,
         delay: &mut DELAY,

@@ -46,7 +46,10 @@
 //!   `crate::layout`. True 90/270 rotation support (swapping which axis is
 //!   the "long" one) is not implemented here.
 
-use crate::driver::{repack_for_panel, transpose_frame, DisplayConfig, DisplayRotation, PanelKind};
+use crate::driver::{
+    invert_packed, repack_for_panel, transpose_frame, DisplayConfig, DisplayRotation, PanelKind,
+};
+use crate::epd_v4::EpdV4;
 use anyhow::{anyhow, Context, Result};
 use epd_waveshare::{epd2in13_v2::Epd2in13, epd2in9_v2::Epd2in9, prelude::*};
 use linux_embedded_hal::{
@@ -63,6 +66,10 @@ type Pin = CdevPin;
 /// -- the published epd-waveshare 0.6.0 only ships the bicolor epd2in7b for
 /// that panel size, so 2.7" falls back to the 2.13" driver upstream.
 enum EinkPanel {
+    /// This crate's own faithful port of pwnagotchi's V4 driver, for the
+    /// 2.13" WaveshareV4 panel the project ships on. Owns four GPIO lines
+    /// (BUSY/DC/RST/PWR); SPI + delay are borrowed per call.
+    EpdV4(EpdV4<Pin, Pin, Pin, Pin>),
     Epd2in13(Epd2in13<SpidevDevice, Pin, Pin, Pin, Delay>),
     Epd2in9(Epd2in9<SpidevDevice, Pin, Pin, Pin, Delay>),
 }
@@ -78,6 +85,7 @@ pub(crate) struct HardwarePanel {
     kind: PanelKind,
     inner: PanelInner,
     rotation: DisplayRotation,
+    invert: bool,
 }
 
 enum PanelInner {
@@ -162,6 +170,27 @@ impl HardwarePanel {
         let mut delay = Delay;
 
         let panel = match kind {
+            PanelKind::Epd2in13V4 => {
+                // The V4 driver drives a PWR line the epd-waveshare path never
+                // touched. GPIO18 is free here (build.sh disables spi1-3cs),
+                // and driving it high replicates pwnagotchi's own module_init.
+                // Requested last so a failure here doesn't strand the other
+                // three lines. Default the line high so the panel is powered
+                // from the moment it's claimed.
+                let pwr = request_pin(
+                    &mut chip,
+                    config.pin_pwr,
+                    "pwnghost-eink-pwr",
+                    LineRequestFlags::OUTPUT,
+                    1,
+                )?;
+                // EpdV4::new runs the full init + Clear(0xFF) + baseline seed,
+                // matching pwnagotchi's WaveshareV4.initialize() exactly.
+                EinkPanel::EpdV4(
+                    EpdV4::new(&mut spi, busy, dc, rst, pwr, &mut delay)
+                        .map_err(|e| anyhow!("EpdV4::new failed: {e:?}"))?,
+                )
+            }
             PanelKind::Epd2in13 => EinkPanel::Epd2in13(
                 Epd2in13::new(&mut spi, busy, dc, rst, &mut delay, None)
                     .map_err(|e| anyhow!("Epd2in13::new failed: {e:?}"))?,
@@ -177,6 +206,7 @@ impl HardwarePanel {
             kind,
             inner: PanelInner::Eink { spi, delay, panel },
             rotation: config.rotation,
+            invert: config.invert,
         })
     }
 
@@ -208,6 +238,7 @@ impl HardwarePanel {
                 display: Box::new(display),
             },
             rotation: config.rotation,
+            invert: config.invert,
         })
     }
 
@@ -220,10 +251,11 @@ impl HardwarePanel {
         height: u32,
         partial: bool,
     ) -> Result<()> {
+        let invert = self.invert;
+        let (panel_w, panel_h) = self.kind.dimensions();
         match &mut self.inner {
             PanelInner::Eink { spi, delay, panel } => {
-                let (panel_w, panel_h) = self.kind.dimensions();
-                let packed = if panel_w == width && panel_h == height {
+                let mut packed = if panel_w == width && panel_h == height {
                     repack_for_panel(buffer, width, height)
                 } else if panel_w == height && panel_h == width {
                     // The common case: this panel's native orientation
@@ -248,6 +280,11 @@ impl HardwarePanel {
                         panel_h
                     ));
                 };
+                // pwnagotchi's ui.invert, applied at the wire-format level so
+                // face, text, and dividers all flip to white-on-black together.
+                if invert {
+                    invert_packed(&mut packed);
+                }
                 macro_rules! push {
                     ($p:expr) => {{
                         if partial {
@@ -266,6 +303,19 @@ impl HardwarePanel {
                     }};
                 }
                 match panel {
+                    EinkPanel::EpdV4(p) => {
+                        if partial {
+                            // Fast partial refresh against the seeded baseline
+                            // (pwnagotchi's render() path).
+                            p.display_partial(spi, delay, &packed)
+                                .map_err(|e| anyhow!("EpdV4 display_partial failed: {e:?}"))?;
+                        } else {
+                            // Full refresh that also reseeds the 0x26 baseline,
+                            // clearing any accumulated ghost ink.
+                            p.display_base_image(spi, delay, &packed)
+                                .map_err(|e| anyhow!("EpdV4 display_base_image failed: {e:?}"))?;
+                        }
+                    }
                     EinkPanel::Epd2in13(p) => push!(p),
                     EinkPanel::Epd2in9(p) => push!(p),
                 }
@@ -285,10 +335,14 @@ impl HardwarePanel {
                         let idx = (y * width + x) as usize;
                         let byte = idx / 8;
                         let bit = idx % 8;
-                        let on = buffer
+                        let mut on = buffer
                             .get(byte)
                             .map(|b| (b >> bit) & 1 != 0)
                             .unwrap_or(false);
+                        // Same ui.invert as the e-ink path: flip ink/background.
+                        if invert {
+                            on = !on;
+                        }
                         pixels.push(Pixel(
                             Point::new(x as i32, y as i32),
                             if on {
@@ -320,6 +374,9 @@ impl HardwarePanel {
                     };
                 }
                 match panel {
+                    EinkPanel::EpdV4(p) => p
+                        .sleep(spi, delay)
+                        .map_err(|e| anyhow!("EpdV4 sleep() failed: {e:?}")),
                     EinkPanel::Epd2in13(p) => sleep!(p),
                     EinkPanel::Epd2in9(p) => sleep!(p),
                 }
@@ -346,6 +403,9 @@ impl HardwarePanel {
                     };
                 }
                 match panel {
+                    EinkPanel::EpdV4(p) => p
+                        .wake_up(spi, delay)
+                        .map_err(|e| anyhow!("EpdV4 wake_up() failed: {e:?}")),
                     EinkPanel::Epd2in13(p) => wake!(p),
                     EinkPanel::Epd2in9(p) => wake!(p),
                 }

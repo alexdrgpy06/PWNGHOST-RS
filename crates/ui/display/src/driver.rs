@@ -74,6 +74,21 @@ pub struct DisplayConfig {
     /// SPI controller via the `spi_path` chip-select, e.g.
     /// `/dev/spidev0.0` == CE0, matching Waveshare's standard HAT wiring.)
     pub pin_rst: u32,
+    /// BCM pin number for the panel's PWR line -- gates power to the whole
+    /// e-ink stack. Only driven by the ground-up V4 driver (`crate::epd_v4`);
+    /// the `epd-waveshare` fallback path never touched it. GPIO 18 is
+    /// pwnagotchi's own `PWR_PIN` in `epdconfig.py`, and it is free on this
+    /// image because `build.sh` disables the `spi1-3cs` overlay that
+    /// otherwise claims GPIO16/17/18. Driving it high matches real
+    /// pwnagotchi's `module_init` exactly.
+    pub pin_pwr: u32,
+    /// Invert the panel: black background, white ink, instead of the e-ink
+    /// default of white background with black ink. This is pwnagotchi's own
+    /// `ui.invert` option (a full image inversion), applied here as a
+    /// bit-flip of the packed frame just before it's sent to the panel, so it
+    /// covers the face, text, and dividers uniformly. Default false (matches
+    /// pwnagotchi's default).
+    pub invert: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +132,8 @@ impl Default for DisplayConfig {
             pin_busy: 24,
             pin_dc: 25,
             pin_rst: 17,
+            pin_pwr: 18,
+            invert: false,
         }
     }
 }
@@ -134,8 +151,17 @@ impl Default for DisplayConfig {
 #[cfg_attr(not(feature = "hardware"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PanelKind {
+    /// 122x250, SSD1680, driven by this crate's own ground-up V4 driver
+    /// (`crate::epd_v4`) -- a byte-for-byte port of pwnagotchi's real
+    /// `epd2in13_V4` Python driver. This is the panel the project actually
+    /// ships on (`display_type = "waveshare_v4"`). Kept distinct from
+    /// `Epd2in13` because V2 and V4 are NOT waveform-identical: sending the
+    /// `epd2in13_v2` LUT/register sequence to real V4 silicon leaves
+    /// incomplete pixel transitions, i.e. the ghosting seen on hardware.
+    Epd2in13V4,
     /// 122x250, SSD1680 (epd-waveshare's `epd2in13_v2` module, built against
     /// its default `epd2in13_v3` waveform feature -- see module docs above).
+    /// Only used for `display_type = "waveshare_v3"`.
     Epd2in13,
     /// 128x296, SSD1680-family (epd-waveshare's `epd2in9_v2` module).
     Epd2in9,
@@ -149,7 +175,7 @@ impl PanelKind {
     /// by the upstream driver crate (`Epd2in13::WIDTH/HEIGHT`, etc.).
     pub(crate) fn dimensions(self) -> (u32, u32) {
         match self {
-            PanelKind::Epd2in13 => (122, 250),
+            PanelKind::Epd2in13V4 | PanelKind::Epd2in13 => (122, 250),
             PanelKind::Epd2in9 => (128, 296),
             PanelKind::Ssd1306_128x64 => (128, 64),
         }
@@ -163,6 +189,10 @@ impl PanelKind {
         let (long, short) = (width.max(height), width.min(height));
         match (long, short) {
             (296, 128) => PanelKind::Epd2in9,
+            // 2.13" (122x250): the ship-default panel. V4 config string gets
+            // our own faithful V4 driver; V3 keeps the epd-waveshare V2
+            // fallback (its waveforms are correct for V3 silicon).
+            (250, 122) if display_type == DisplayType::WaveshareV4 => PanelKind::Epd2in13V4,
             // 2.7" (264x176) isn't supported here: the published
             // epd-waveshare 0.6.0 (the pinned version) has no plain
             // monochrome epd2in7 module, only the bicolor epd2in7b variant
@@ -222,6 +252,19 @@ pub(crate) fn repack_for_panel(src: &[u8], width: u32, height: u32) -> Vec<u8> {
 /// using this crate's internal (unpadded, flat-bitstream) convention.
 pub(crate) fn packed_frame_bytes(width: u32, height: u32) -> usize {
     ((width as u64 * height as u64).div_ceil(8)) as usize
+}
+
+/// Invert a panel-format (post-`repack_for_panel`) buffer in place: flip every
+/// bit, turning a white-background/black-ink frame into a
+/// black-background/white-ink one. This is pwnagotchi's `ui.invert` applied at
+/// the wire-format level -- a full image inversion, so face, text, and
+/// dividers all flip together, including the row-padding bits (which become
+/// black, matching the inverted background). Cheap enough to run per frame.
+#[cfg_attr(not(feature = "hardware"), allow(dead_code))]
+pub(crate) fn invert_packed(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = !*b;
+    }
 }
 
 /// Rotates a logical `width` x `height` framebuffer (this crate's internal
@@ -582,11 +625,18 @@ mod tests {
     fn test_panel_kind_resolve_matches_known_sizes() {
         assert_eq!(
             PanelKind::resolve(DisplayType::WaveshareV4, 250, 122),
-            PanelKind::Epd2in13
+            PanelKind::Epd2in13V4,
+            "the ship-default 2.13\" V4 panel must use our own V4 driver, not the V2 fallback"
         );
         assert_eq!(
             PanelKind::resolve(DisplayType::WaveshareV4, 122, 250),
-            PanelKind::Epd2in13
+            PanelKind::Epd2in13V4,
+            "orientation-swapped 2.13\" V4 still resolves to the V4 driver"
+        );
+        assert_eq!(
+            PanelKind::resolve(DisplayType::WaveshareV3, 250, 122),
+            PanelKind::Epd2in13,
+            "V3 config string keeps the epd-waveshare V2 driver (correct waveforms for V3 silicon)"
         );
         assert_eq!(
             PanelKind::resolve(DisplayType::WaveshareV4, 264, 176),
@@ -606,6 +656,7 @@ mod tests {
     #[test]
     fn test_panel_kind_dimensions_roundtrip() {
         for kind in [
+            PanelKind::Epd2in13V4,
             PanelKind::Epd2in13,
             PanelKind::Epd2in9,
             PanelKind::Ssd1306_128x64,
@@ -613,6 +664,24 @@ mod tests {
             let (w, h) = kind.dimensions();
             assert!(w > 0 && h > 0);
         }
+    }
+
+    #[test]
+    fn test_invert_packed_flips_every_bit() {
+        // White background (0xFF) inverts to black (0x00); a byte with ink
+        // (some 0 bits) inverts so those become 1 (white ink on black).
+        let mut buf = vec![0xFFu8, 0x00u8, 0b1010_1100u8];
+        invert_packed(&mut buf);
+        assert_eq!(buf, vec![0x00u8, 0xFFu8, 0b0101_0011u8]);
+    }
+
+    #[test]
+    fn test_invert_packed_is_its_own_inverse() {
+        let original = vec![0xFFu8, 0x3Cu8, 0x81u8, 0x00u8];
+        let mut buf = original.clone();
+        invert_packed(&mut buf);
+        invert_packed(&mut buf);
+        assert_eq!(buf, original, "inverting twice must return the original frame");
     }
 
     #[test]

@@ -9,7 +9,7 @@ pub enum HealingLayer {
     FwWatchdog,
     CrashLoop,
     CaptureBackoff,
-    GpioCycle,
+    InterfaceRebuild,
     GiveUp,
     UsbLifeline,
 }
@@ -19,8 +19,8 @@ impl HealingLayer {
         match self {
             HealingLayer::FwWatchdog => Some(HealingLayer::CrashLoop),
             HealingLayer::CrashLoop => Some(HealingLayer::CaptureBackoff),
-            HealingLayer::CaptureBackoff => Some(HealingLayer::GpioCycle),
-            HealingLayer::GpioCycle => Some(HealingLayer::GiveUp),
+            HealingLayer::CaptureBackoff => Some(HealingLayer::InterfaceRebuild),
+            HealingLayer::InterfaceRebuild => Some(HealingLayer::GiveUp),
             HealingLayer::GiveUp => Some(HealingLayer::UsbLifeline),
             HealingLayer::UsbLifeline => None,
         }
@@ -32,7 +32,7 @@ impl HealingLayer {
 pub enum HealingAction {
     None,
     RestartCapture,
-    PowerCycleGpio,
+    RebuildInterface,
     EnterSafeMode,
     EnableUsbLifeline,
 }
@@ -45,6 +45,24 @@ pub struct HealingConfig {
     pub gpio_cycle_pin: u8,
     pub gpio_cycle_duration_ms: u64,
     pub max_capture_backoff_attempts: u32,
+    /// Whether the healer may escalate into `HealingLayer::InterfaceRebuild`
+    /// (SoftRecover: `modprobe -r brcmfmac` + monitor-interface rebuild).
+    ///
+    /// Defaults to **false**, and that default is load-bearing. The first
+    /// image ever built with this layer armed hard-hung a real Pi Zero 2W
+    /// (BCM43436B0) roughly a minute into every boot -- console dead, ACT
+    /// LED off -- on BOTH the 32-bit and 64-bit builds. The mechanism:
+    /// `rebuild_monitor_interface` unloads `brcmfmac` while bettercap still
+    /// holds `wlan0mon` open and `wlan_keepalive` polls it every 100ms
+    /// (both `Restart=always`), tearing the SDIO driver out from under a
+    /// live monitor interface.
+    ///
+    /// Leave this false until the rebuild sequence is reworked to stop its
+    /// consumers and delete `wlan0mon` BEFORE touching the module, and
+    /// until `fw_patcher::recovery::RebuildTracker`'s rate limit is
+    /// actually wired in (it is currently constructed nowhere).
+    #[serde(default)]
+    pub enable_interface_rebuild: bool,
 }
 
 impl Default for HealingConfig {
@@ -55,6 +73,7 @@ impl Default for HealingConfig {
             gpio_cycle_pin: 41,
             gpio_cycle_duration_ms: 100,
             max_capture_backoff_attempts: 5,
+            enable_interface_rebuild: false,
         }
     }
 }
@@ -130,6 +149,18 @@ impl Healer {
         self.state.crash_window.clear();
         self.state.consecutive_crashes = 0;
         self.state.uptime_since_recovery = now - self.started_at;
+
+        // A healthy heartbeat means the fault cleared, so walk the ladder
+        // back down. Without this, escalation is a one-way ratchet: clearing
+        // the crash window is not enough, because `decide()`'s CaptureBackoff
+        // branch escalates on elapsed time in the layer ALONE, ignoring the
+        // crash count. So a unit that recovered on its own (e.g. bettercap
+        // finished one `Restart=always` cycle) would still be driven into
+        // safe mode 31s later, purely because it once passed through that
+        // layer -- a silent "boots, then stops capturing forever" failure.
+        if self.state.active_layer != HealingLayer::FwWatchdog {
+            self.deescalate();
+        }
     }
 
     pub fn active_layer(&self) -> HealingLayer {
@@ -142,7 +173,7 @@ impl Healer {
             HealingLayer::FwWatchdog | HealingLayer::CrashLoop => {
                 self.crashes_in_window(Instant::now()) >= self.config.crash_threshold
             }
-            HealingLayer::CaptureBackoff | HealingLayer::GpioCycle | HealingLayer::GiveUp => true,
+            HealingLayer::CaptureBackoff | HealingLayer::InterfaceRebuild | HealingLayer::GiveUp => true,
             HealingLayer::UsbLifeline => false,
         }
     }
@@ -176,14 +207,25 @@ impl Healer {
                 let max_backoff =
                     Self::capture_backoff_max_duration(self.config.max_capture_backoff_attempts);
                 if self.time_in_current_layer() > max_backoff {
-                    self.escalate();
-                    HealingAction::PowerCycleGpio
+                    if self.config.enable_interface_rebuild {
+                        self.escalate();
+                        HealingAction::RebuildInterface
+                    } else {
+                        // Skip the InterfaceRebuild layer entirely rather than
+                        // stepping into it and emitting a no-op: entering the
+                        // layer at all would leave `active_layer` reporting a
+                        // recovery mode that can never run. See
+                        // `HealingConfig::enable_interface_rebuild` for why
+                        // this is off by default.
+                        self.escalate_to(HealingLayer::GiveUp);
+                        HealingAction::EnterSafeMode
+                    }
                 } else {
                     HealingAction::RestartCapture
                 }
             }
 
-            HealingLayer::GpioCycle => {
+            HealingLayer::InterfaceRebuild => {
                 self.escalate();
                 HealingAction::EnterSafeMode
             }
@@ -208,6 +250,14 @@ impl Healer {
             self.state.layer_started_at = Instant::now();
             self.escalation_count += 1;
         }
+    }
+
+    /// Jump straight to a specific layer, skipping any layers in between.
+    /// Used to bypass a layer whose recovery action is disabled by config.
+    fn escalate_to(&mut self, layer: HealingLayer) {
+        self.state.active_layer = layer;
+        self.state.layer_started_at = Instant::now();
+        self.escalation_count += 1;
     }
 
     /// De-escalate back to FwWatchdog
@@ -275,6 +325,58 @@ impl Default for Healer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drive a healer to `CaptureBackoff` with a zero-length backoff window,
+    /// so the next `decide()` is guaranteed to hit the escalation branch
+    /// without the test having to sleep for the real 31s.
+    fn healer_at_capture_backoff(config: HealingConfig) -> Healer {
+        let mut healer = Healer::with_config(HealingConfig {
+            max_capture_backoff_attempts: 0,
+            ..config
+        });
+        healer.escalate(); // FwWatchdog -> CrashLoop
+        healer.escalate(); // CrashLoop   -> CaptureBackoff
+        assert_eq!(healer.active_layer(), HealingLayer::CaptureBackoff);
+        std::thread::sleep(Duration::from_millis(5));
+        healer
+    }
+
+    /// Regression test for the hard-hang that bricked both the 32-bit and
+    /// 64-bit images: with stock config the healer must NEVER emit
+    /// `RebuildInterface`, because that action runs `modprobe -r brcmfmac`
+    /// underneath a live monitor interface and takes the whole board down.
+    #[test]
+    fn interface_rebuild_is_gated_off_by_default() {
+        assert!(
+            !HealingConfig::default().enable_interface_rebuild,
+            "InterfaceRebuild must stay opt-in: it hard-hangs real hardware"
+        );
+
+        let mut healer = healer_at_capture_backoff(HealingConfig::default());
+        let action = healer.decide();
+
+        assert_eq!(action, HealingAction::EnterSafeMode);
+        assert_ne!(action, HealingAction::RebuildInterface);
+        assert_eq!(
+            healer.active_layer(),
+            HealingLayer::GiveUp,
+            "the InterfaceRebuild layer must be skipped, not merely no-opped"
+        );
+    }
+
+    /// The layer is disabled, not deleted -- an operator who explicitly opts
+    /// in still gets it, so the T10 recovery work stays reachable.
+    #[test]
+    fn interface_rebuild_fires_only_when_explicitly_enabled() {
+        let mut healer = healer_at_capture_backoff(HealingConfig {
+            enable_interface_rebuild: true,
+            ..Default::default()
+        });
+        let action = healer.decide();
+
+        assert_eq!(action, HealingAction::RebuildInterface);
+        assert_eq!(healer.active_layer(), HealingLayer::InterfaceRebuild);
+    }
     use std::thread::sleep;
 
     #[test]
@@ -330,9 +432,12 @@ mod tests {
         );
         assert_eq!(
             HealingLayer::CaptureBackoff.next(),
-            Some(HealingLayer::GpioCycle)
+            Some(HealingLayer::InterfaceRebuild)
         );
-        assert_eq!(HealingLayer::GpioCycle.next(), Some(HealingLayer::GiveUp));
+        assert_eq!(
+            HealingLayer::InterfaceRebuild.next(),
+            Some(HealingLayer::GiveUp)
+        );
         assert_eq!(HealingLayer::GiveUp.next(), Some(HealingLayer::UsbLifeline));
         assert_eq!(HealingLayer::UsbLifeline.next(), None);
     }
@@ -349,7 +454,7 @@ mod tests {
         assert_eq!(healer.active_layer(), HealingLayer::CaptureBackoff);
 
         healer.escalate();
-        assert_eq!(healer.active_layer(), HealingLayer::GpioCycle);
+        assert_eq!(healer.active_layer(), HealingLayer::InterfaceRebuild);
 
         healer.escalate();
         assert_eq!(healer.active_layer(), HealingLayer::GiveUp);
