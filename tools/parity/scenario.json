@@ -1,0 +1,10 @@
+{
+  "name": "baseline-capture-v1",
+  "epoch_seconds": 15,
+  "events": [
+    {"t": 0,  "kind": "ap_appear",    "bssid": "d8:ef:42:a8:a2:24", "ssid": "MuggleNetworkThingy", "channel": 6, "rssi": -55, "wpa": 2},
+    {"t": 5,  "kind": "client_join",  "bssid": "d8:ef:42:a8:a2:24", "station": "b2:68:e6:30:ab:3b"},
+    {"t": 20, "kind": "handshake",    "bssid": "d8:ef:42:a8:a2:24"},
+    {"t": 40, "kind": "ap_disappear", "bssid": "d8:ef:42:a8:a2:24"}
+  ]
+}
