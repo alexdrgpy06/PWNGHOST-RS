@@ -31,7 +31,7 @@ fn main() {
             .draw_pwnagotchi_frame(
                 &mut buf, w, h, 6, 20, "00:22:36", "pwnghost",
                 "Looking around ...", "(text fallback)", Some(name),
-                0, 0, 3, 150, "AUTO", None, Some("CPU 0.42\nMEM 34%\nTMP 47C"),
+                0, 0, 3, 720, "AUTO", None, Some("CPU 0.42  MEM 34%  TMP 47C"),
             )
             .unwrap();
         let (ow, oh) = (w * SCALE, h * SCALE);

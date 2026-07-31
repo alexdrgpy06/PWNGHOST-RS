@@ -1366,7 +1366,9 @@ async fn main() -> anyhow::Result<()> {
                         if lines.is_empty() {
                             None
                         } else {
-                            Some(lines.join("\n"))
+                            // One compact row (drawn beside the XP bar in the
+                            // bottom band); layout flattens any newlines too.
+                            Some(lines.join("  "))
                         }
                     } else {
                         None

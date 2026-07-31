@@ -226,8 +226,8 @@ impl LayoutEngine {
         face_image: Option<&str>,
         handshakes: u32,
         total_handshakes: u32,
-        _level: u32,
-        _xp: u32,
+        level: u32,
+        xp: u32,
         mode: &str,
         friend: Option<(&str, &str)>,
         info: Option<&str>,
@@ -282,18 +282,25 @@ impl LayoutEngine {
         let png_dims = png_name
             .and_then(|n| png_faces::face_dimensions(&self.config.face_image_dir, n));
 
-        if let (Some(name), Some((fw, _fh))) = (png_name, png_dims) {
-            // Face image on the left, below the name. Scale it up to fill most
-            // of the left column height (between the top divider and line2)
-            // while leaving a usable right column for the voice + system info.
+        if let (Some(name), Some((fw, fh))) = (png_name, png_dims) {
+            // Bottom band (just above line2) holds a single row: an XP progress
+            // bar plus the one-line system-info string (CPU/MEM/TEMP). Keeping
+            // the stats to one bottom row -- instead of stacking them in the
+            // right column -- gives the voice text the whole right column, so
+            // it's far more readable (requested).
+            let band_h = UI_TEXT_PX as i32; // ~10px
+            let band_y = self.config.line2_y - band_h - 1;
+
+            // Face image on the left, below the name, scaled to fill the height
+            // down to the bottom band while leaving a usable right column.
             let face_x = 1i32;
             let face_y = self.config.name_y + UI_TEXT_PX as i32;
-            let avail_h = (self.config.line2_y - face_y - 1).max(1) as f32;
-            // Target ~62% of the width for the face so ~90px stays for the
-            // right column; also cap by available height so it never overruns.
-            let target_w = (width as f32 * 0.62) / fw as f32;
-            let target_h = avail_h / fw as f32; // (fh ~= fw here for square art)
-            let scale = target_w.min(target_h).clamp(1.0, 2.5);
+            let avail_h = (band_y - face_y - 2).max(1) as f32;
+            // Scale up to the smaller of the width budget (~58% of the panel,
+            // leaving the right column for voice) and the available height.
+            let target_w = (width as f32 * 0.58) / fw as f32;
+            let target_h = avail_h / fh as f32;
+            let scale = target_w.min(target_h).clamp(1.0, 2.6);
             let (dw, _dh) = png_faces::blit_face_at(
                 &self.config.face_image_dir,
                 name,
@@ -304,28 +311,31 @@ impl LayoutEngine {
             )
             .unwrap_or((0, 0));
 
-            // Right column: voice/status text on top, then system info
-            // (CPU / MEM / TEMP, supplied by the caller as newline-separated
-            // lines) stacked below it -- like a plugin's own UI element.
-            // Channel and pwned count are intentionally NOT repeated here:
-            // they already live in the top bar (CH) and bottom bar (PWND).
+            // Right column: voice/status text only, now with the full column
+            // height available so it wraps to more (readable) lines.
             let col_x = face_x + dw as i32 + 5;
             let right_chars = (((width as i32 - col_x) / 6).max(5)) as usize;
             let line_h = UI_TEXT_PX as i32 + 2;
             let mut row_y = face_y;
-            for line in wrap_status_text(status, right_chars).into_iter().take(3) {
+            for line in wrap_status_text(status, right_chars).into_iter().take(5) {
+                if row_y > band_y - line_h {
+                    break;
+                }
                 draw_ttf_line(&mut fb, &line, col_x, row_y, UI_TEXT_PX, TtfStyle::Bold);
                 row_y += line_h;
             }
+
+            // Bottom band: XP bar on the left, system-info row on the right,
+            // both on the same height. Bar kept narrow so the CPU/MEM/TEMP row
+            // fits without clipping at the right edge.
+            let bar_w = 70i32;
+            let frac = (xp % 1000) as f32 / 1000.0;
+            draw_xp_bar(&mut fb, 2, band_y, bar_w, band_h, level, frac);
             if let Some(info) = info {
-                row_y += 3; // small gap between voice and the stats block
-                for line in info.lines() {
-                    if row_y > self.config.line2_y - UI_TEXT_PX as i32 {
-                        break;
-                    }
-                    draw_ttf_line(&mut fb, line, col_x, row_y, UI_TEXT_PX, TtfStyle::Bold);
-                    row_y += line_h;
-                }
+                // Single line to the right of the XP bar (newlines flattened to
+                // spaces so a multi-line info string still fits one row).
+                let flat = info.replace('\n', "  ");
+                draw_ttf_line(&mut fb, &flat, 2 + bar_w + 6, band_y, UI_TEXT_PX, TtfStyle::Bold);
             }
         } else {
             // Text mode: status top-right, kaomoji face centered (35pt).
@@ -518,6 +528,41 @@ fn draw_labeled_value(
     draw_line(fb, label, style, x, y)?;
     let value_x = x + label.chars().count() as i32 * 6 + 4;
     draw_line(fb, value, style, value_x, y)
+}
+
+/// Draw an XP progress bar: a `LvN` label, an outlined track, and a filled
+/// portion proportional to `frac` (0..=1, progress within the current level).
+/// Used at the bottom band of the image-face (pwnachu) layout.
+fn draw_xp_bar(
+    fb: &mut FrameBuffer<'_>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    level: u32,
+    frac: f32,
+) {
+    // "LvN " label, then the track starts after it.
+    let label = format!("Lv{level}");
+    let label_w = draw_ttf_line(fb, &label, x, y, UI_TEXT_PX, TtfStyle::Bold);
+    let track_x = x + label_w + 3;
+    let track_w = (w - label_w - 3).max(4);
+    // Outline.
+    for gx in 0..track_w {
+        fb.set_pixel(track_x + gx, y, true);
+        fb.set_pixel(track_x + gx, y + h - 1, true);
+    }
+    for gy in 0..h {
+        fb.set_pixel(track_x, y + gy, true);
+        fb.set_pixel(track_x + track_w - 1, y + gy, true);
+    }
+    // Fill (inset by 2px so it reads distinctly inside the outline).
+    let fill_w = ((track_w - 4) as f32 * frac.clamp(0.0, 1.0)).round() as i32;
+    for gy in 2..(h - 2).max(2) {
+        for gx in 0..fill_w {
+            fb.set_pixel(track_x + 2 + gx, y + gy, true);
+        }
+    }
 }
 
 /// Draw a full-width horizontal divider line at `y` -- the section
