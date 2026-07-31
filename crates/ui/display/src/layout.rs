@@ -535,13 +535,53 @@ fn draw_ttf_line(
                 // 16 px cell to ~px so it visually matches the TTF glyphs.
                 let scale = ((px as i32 + 8) / 16).max(1);
                 if let Some(bits) = fonts::kaomoji_glyph(ch) {
-                    blit_glyph(fb, bits, pen_x, y, scale);
+                    blit_glyph(fb, bits, pen_x, unifont_cell_top(y, ascent, scale), scale);
+                    // Advance by the cell's ACTUAL rendered width, not the
+                    // generic tofu-box heuristic below. At the real face size
+                    // (px=35, scale=2) the heuristic returns ~21px while the
+                    // cell painted is 32px wide -- the next character started
+                    // 11px inside the glyph just drawn, overlapping it. For a
+                    // face like "(\u{2310}\u{25a0}_\u{25a0})", where both
+                    // symbols after '(' fall back to Unifont, that stacked
+                    // into the merged, garbled clump seen on real hardware
+                    // (confirmed against the user's photos), not just a minor
+                    // vertical misalignment.
+                    pen_x += fonts::GLYPH_CELL_W as i32 * scale;
+                } else {
+                    // No bitmap either (codepoint outside the pre-rasterized
+                    // set) -- nothing was drawn, so fall back to the TTF
+                    // advance heuristic just to keep the cursor moving.
+                    pen_x += ttf::advance_of(style, ch, px);
                 }
-                pen_x += ttf::advance_of(style, ch, px);
             }
         }
     }
     pen_x - x
+}
+
+/// Row (0..16) of Unifont's 16px-em glyph cell that its baseline sits on.
+///
+/// Unifont's published metrics are a 16px em with a 14px ascent and 2px
+/// descent (<https://unifoundry.com/unifont/>), so the baseline sits 14 rows
+/// down from the top of every glyph's 16x16 cell -- this holds for the whole
+/// font at its native size, not per-glyph, since it's a fixed-metrics bitmap
+/// font.
+const UNIFONT_BASELINE_ROW: i32 = 14;
+
+/// Top-left y for a Unifont fallback cell so its baseline lands on the same
+/// line the TTF path uses (`y + ascent`), instead of the cell's *top* sitting
+/// at the line's top.
+///
+/// Before this, `draw_ttf_line`'s fallback branch passed `y` (line-top)
+/// straight to [`blit_glyph`] while the TTF branch placed glyphs at
+/// `y + ascent - g.top` (baseline-aligned) -- every Unifont glyph rendered
+/// `ascent` pixels too high, floating disconnected above the TTF-drawn
+/// characters around it. This is what made mixed-font kaomoji (e.g. the COOL
+/// face `(⌐■_■)`, whose `⌐`/`■` fall back to Unifont) look wrong on real
+/// hardware even though each individual glyph bitmap was correct in isolation
+/// (confirmed by inspecting the raw atlas bytes for U+2310/U+25A0).
+fn unifont_cell_top(y: i32, ascent: i32, scale: i32) -> i32 {
+    y + ascent - UNIFONT_BASELINE_ROW * scale
 }
 
 /// Total pixel width [`draw_ttf_line`] would occupy for `text` at `px`.
@@ -640,6 +680,104 @@ mod tests {
             .unwrap();
         // Some pixels should now be set.
         assert!(buffer.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn test_unifont_cell_top_aligns_baseline_with_ttf_line() {
+        // ascent=20, scale=2: the cell's baseline row (14*scale=28 rows down
+        // from the cell's top) must land exactly on the TTF baseline (y+ascent).
+        assert_eq!(unifont_cell_top(100, 20, 2), 100 + 20 - 28);
+    }
+
+    #[test]
+    fn test_unifont_fallback_glyph_shares_baseline_with_ttf_glyphs() {
+        // Regression test for the fallback-cell vertical alignment: '\u{5355}'
+        // (单, CJK -- confirmed missing from DejaVu by
+        // `ttf::test_missing_glyph_returns_none`, and confirmed present in the
+        // Unifont atlas by `test_draw_face_centered_renders_kaomoji`'s
+        // "(单__单)" face) genuinely exercises the fallback path, unlike
+        // '\u{25a0}' (BLACK SQUARE) or '\u{2310}' (the COOL face's glasses
+        // symbols) -- DejaVu Sans Mono Bold actually HAS native glyphs for
+        // those (confirmed via a real-PIL reference render using the same
+        // bundled font, see tools/parity/probes/render_reference_face.py),
+        // so they take the `Some(g)` branch above and never reach this
+        // fallback at all. Before this fix, the fallback cell's TOP was
+        // pinned to the line's top instead of its BASELINE being aligned to
+        // the TTF baseline, so it rendered `ascent` pixels too high --
+        // floating well above where a same-line TTF glyph like 'H' sits.
+        // Both should reach down to roughly the same bottom row.
+        // Production parameters: `draw_face_centered` renders faces at
+        // `face_size = 35` in `TtfStyle::Bold` (`LayoutConfig::default`).
+        // Smaller sizes matter less here: at scale=1 (px <~24) Unifont's
+        // 14-row baseline happens to sit close to typical font ascents, so
+        // the bug's old y-only placement was accidentally near-correct and a
+        // test at px=16 doesn't discriminate. At the real face size
+        // (scale=2), the offset is large -- this is the size that must
+        // actually be tested.
+        let width = 96u32;
+        let height = 64u32;
+        let px = 35u32;
+        let y = 4i32;
+
+        let mut buf_ttf = vec![0u8; (width * height).div_ceil(8) as usize];
+        let mut buf_fallback = vec![0u8; (width * height).div_ceil(8) as usize];
+        {
+            let mut fb = FrameBuffer::new(&mut buf_ttf, width, height);
+            draw_ttf_line(&mut fb, "H", 2, y, px, TtfStyle::Bold);
+        }
+        {
+            let mut fb = FrameBuffer::new(&mut buf_fallback, width, height);
+            draw_ttf_line(&mut fb, "\u{5355}", 2, y, px, TtfStyle::Bold);
+        }
+
+        let bottom_ink_row = |buf: &[u8]| -> Option<u32> {
+            (0..height)
+                .rev()
+                .find(|&row| (0..width).any(|col| pixel_on(buf, width, col, row)))
+        };
+        let ttf_bottom = bottom_ink_row(&buf_ttf).expect("TTF glyph 'H' drew no pixels");
+        let fallback_bottom =
+            bottom_ink_row(&buf_fallback).expect("fallback glyph U+5355 drew no pixels");
+
+        let diff = (ttf_bottom as i32 - fallback_bottom as i32).abs();
+        assert!(
+            diff <= 3,
+            "fallback glyph's baseline diverges from the TTF baseline by {diff}px \
+             (ttf_bottom={ttf_bottom}, fallback_bottom={fallback_bottom}) -- \
+             it's floating instead of sitting on the same line"
+        );
+    }
+
+    #[test]
+    fn test_unifont_fallback_advance_matches_rendered_cell_width() {
+        // Regression test: at the real face size (px=35, TtfStyle::Bold --
+        // LayoutConfig::default), draw two consecutive Unifont-fallback
+        // glyphs ('\u{5355}\u{5355}' -- 单, confirmed missing from DejaVu, see
+        // the sibling baseline test above for why this char and not the COOL
+        // face's own '\u{2310}'/'\u{25a0}' -- those ARE covered by DejaVu and
+        // never reach this path) and assert the pen advanced by the FULL
+        // rendered cell width between them, not the generic TTF tofu-box
+        // heuristic (~21px vs the actual 32px cell at scale=2), which used to
+        // make the second glyph start 11px inside the first one's footprint.
+        let width = 96u32;
+        let height = 64u32;
+        let px = 35u32;
+        let y = 4i32;
+        let scale = ((px as i32 + 8) / 16).max(1);
+
+        let mut buf = vec![0u8; (width * height).div_ceil(8) as usize];
+        let advanced = {
+            let mut fb = FrameBuffer::new(&mut buf, width, height);
+            draw_ttf_line(&mut fb, "\u{5355}\u{5355}", 2, y, px, TtfStyle::Bold)
+        };
+        let expected = fonts::GLYPH_CELL_W as i32 * scale * 2; // two fallback cells
+        assert_eq!(
+            advanced, expected,
+            "pen advanced {advanced}px for two Unifont fallback glyphs, expected \
+             {expected}px (2 * {}px cell) -- a shorter advance means the second \
+             glyph overlaps the first",
+            fonts::GLYPH_CELL_W as i32 * scale
+        );
     }
 
     #[test]

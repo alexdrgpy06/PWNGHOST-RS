@@ -21,7 +21,7 @@ pub use plugins::{AgentRef, LuaPlugin, PeerInfo, PluginApi, PluginManager};
 
 use chrono::{DateTime, Utc};
 use mac_addr::MacAddr;
-use pwncore::{AccessPoint, Channel, Mood, Peer as CorePeer};
+use pwncore::{AccessPoint, AgentMode, Channel, Mood, Peer as CorePeer};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -219,8 +219,22 @@ impl Agent {
                 }
                 self.epoch_tracker.current.track_deauth();
                 self.epoch_tracker.current.did_deauth = true;
+                self.epoch_tracker.current.mode = AgentMode::Attack;
+                // Real pwnagotchi flips the face to INTENSE while deauthing
+                // (`view.on_deauth` -> `faces.INTENSE`). Previously only the
+                // voice line changed, so the face never reacted to an attack --
+                // the iconic attack faces were unreachable. Set the mood before
+                // borrowing `ap_ssid` below (which borrows `self`). Don't paint
+                // over a fresh capture celebration compute_mood set this tick.
+                if !matches!(
+                    self.current_mood,
+                    Mood::Happy | Mood::Excited | Mood::Grateful
+                ) {
+                    self.current_mood = Mood::Intense;
+                }
                 let ap_ssid = self.ap_ssid(bssid);
-                self.current_phrase = Mood::Cool.voice_line_with_context(None, ap_ssid, Some(bssid));
+                self.current_phrase =
+                    Mood::Intense.voice_line_with_context(None, ap_ssid, Some(bssid));
             }
             AgentAction::Associate(bssid) => {
                 if let Ok(mac) = bssid.parse::<MacAddr>() {
@@ -229,9 +243,20 @@ impl Agent {
                 }
                 self.epoch_tracker.current.track_assoc();
                 self.epoch_tracker.current.did_associate = true;
+                self.epoch_tracker.current.mode = AgentMode::Attack;
                 self.personality.update_on_association();
+                // Real pwnagotchi shows the COOL (glasses) face while
+                // associating (`view.on_assoc` -> `faces.COOL`) -- the glasses
+                // face the user correctly noted was never appearing. Set before
+                // borrowing `ap_ssid`.
+                if !matches!(
+                    self.current_mood,
+                    Mood::Happy | Mood::Excited | Mood::Grateful
+                ) {
+                    self.current_mood = Mood::Cool;
+                }
                 let ap_ssid = self.ap_ssid(bssid);
-                self.current_phrase = Mood::Intense.voice_line_with_context(None, ap_ssid, None);
+                self.current_phrase = Mood::Cool.voice_line_with_context(None, ap_ssid, None);
             }
             _ => {}
         }
