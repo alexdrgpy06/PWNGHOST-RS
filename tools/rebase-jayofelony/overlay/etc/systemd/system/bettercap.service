@@ -3,6 +3,17 @@ Description=bettercap (real capture engine for pwnghost-rs, Phase 1 rework)
 Documentation=https://bettercap.org
 After=network.target
 Wants=network.target
+# Bound the restart loop. With `Restart=always` + `RestartSec=10` and no limit
+# declared, systemd's global default (5 starts per 10s) is never reached at one
+# start per ~10s -- so a bettercap that cannot start restarts forever, and
+# every single cycle re-runs `ExecStartPre=pwnghost-monstart-if-needed`, which
+# re-runs `monstart` (`iw phy … interface add wlan0mon type monitor`, plus
+# `ifconfig wlan0 down` / `ifconfig wlan0mon up`) against the nexmon SDIO
+# FullMAC chip. That is unbounded interface churn on the exact bus this project
+# already knows is fragile. 5 attempts per 5 minutes still gives a slow radio
+# plenty of chances to come up, then stops hammering it.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple

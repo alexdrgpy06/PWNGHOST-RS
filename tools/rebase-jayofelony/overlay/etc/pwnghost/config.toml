@@ -68,6 +68,9 @@ accent_b = 80
 enabled = true
 rotation = 180
 display_type = "waveshare_v4"
+# Black background, white text/face (pwnagotchi's ui.invert). Set false for the
+# stock white-background e-ink look.
+invert = true
 
 [ui.faces]
 png = false

@@ -7,6 +7,14 @@ Requires=bluetooth.service
 # Use the standard bluez-tools agent rather than a custom binary. It registers
 # a NoInputNoOutput pairing agent so a phone can pair without a PIN prompt.
 Type=simple
+# `discoverable on` alone fails unconditionally on a freshly booted
+# controller: BlueZ rejects it with org.bluez.Error.Failed until the adapter
+# is Powered=yes first, confirmed directly from a real boot's bootlog.txt
+# (`Controller ...: Powered: no` immediately followed by the discoverable
+# failure and this unit exiting 1/FAILURE). `After=/Requires=bluetooth.service`
+# only guarantees bluetoothd is running, not that the controller has been
+# powered on -- that's a second, separate step.
+ExecStartPre=/usr/bin/bluetoothctl power on
 ExecStartPre=/usr/bin/bluetoothctl discoverable on
 ExecStart=/usr/bin/bt-agent --capability=NoInputNoOutput
 Restart=on-failure

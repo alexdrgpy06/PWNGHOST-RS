@@ -211,6 +211,51 @@ Output: `pwnghost-rs-rebased-pi-zero-2w-2.8.9.img.xz` (32-bit bullseye) /
   it per-device once a phone's MAC is configured, matching pi-gen's
   design.
 
+## Debugging a device you can't reach
+
+This board has no serial adapter attached, SSH is unavailable while the
+WiFi chip is coming up, and journald is volatile (zram-backed), so a hard
+hang loses every log line that was never flushed. The only channel that
+always survives is the FAT boot partition: pull the SD card, read it on
+any PC. Three things now use that channel.
+
+**`pwnghost.conf` — kill switches you can edit in Notepad.** Installed
+from `bootfiles/pwnghost.conf` onto the boot partition (and *not*
+overwritten if you've already edited it). Each key disables one
+subsystem, so you can bisect a hang at one boot per experiment with no
+rebuild and no reflash. Read by `crates/pwnghost-rs/src/bootcfg.rs`; a
+missing or malformed file falls back to safe built-in defaults rather
+than failing the daemon.
+
+Two keys default to **off**, and that is load-bearing rather than
+cautious. `fw_monitor` and `healer_rebuild` each reach the SDIO WiFi bus,
+were enabled for the first time in the build that hard-hung a real Zero
+2W on *both* the 32- and 64-bit images, and neither had ever run on
+hardware. `fw_monitor` is the worse-named of the two: despite taking a
+`firmware_dir` argument it does not poll the filesystem, it drives raw
+SDIO firmware-RAM transactions through the nexmon `brcmfmac` netlink
+interface. See the comments in `bootfiles/pwnghost.conf`.
+
+**`bootstage.txt` — a breadcrumb trail that survives a freeze.** The
+daemon appends one line per startup milestone and `fsync`s each
+immediately, so the last line names the stage it was in when it stopped.
+The previous boot's trail is kept as `bootstage.prev.txt`, so a failed
+boot's evidence is still readable after you power-cycle into a working
+configuration. This is the part `bootlog.txt` could never do: that runs
+only at `multi-user.target`, i.e. after the interesting services have
+already started.
+
+**An un-silenced console.** The base image ships `quiet` in
+`cmdline.txt`, which suppresses exactly the kernel messages that identify
+a driver-level hang -- while `console=tty1` is already present, so the
+HDMI output was being muted for no benefit. `build.sh` now strips `quiet`
+and adds `loglevel=8 ignore_loglevel`, making the last kernel line before
+a hang photographable. `config.txt` also gains a commented-out block for
+`enable_uart=1` / `dtoverlay=disable-bt` (serial console, needs a USB-TTL
+adapter) and `dtoverlay=ramoops` (panic capture across a reboot, needs a
+watchdog reset rather than a pulled power lead) -- shipped off, so
+escalating is a Notepad edit rather than another rebuild.
+
 ## Display
 
 The shipped `/etc/pwnghost/config.toml` (see `overlay/etc/pwnghost/`)

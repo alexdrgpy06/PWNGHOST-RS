@@ -154,6 +154,10 @@ fi
 WORK_DIR="${WORK_DIR:-/work}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-$WORK_DIR/artifacts}"
 OVERLAY_DIR="${OVERLAY_DIR:-$WORK_DIR/overlay}"
+# Files installed onto the FAT boot partition (readable/editable from Windows
+# by just putting the SD card in a PC), as opposed to OVERLAY_DIR which is the
+# rootfs overlay.
+BOOTFILES_DIR="${BOOTFILES_DIR:-$WORK_DIR/bootfiles}"
 
 # RAW_IMG/BOOT_MNT/ROOT_MNT below are fixed paths under WORK_DIR, not
 # scoped per board/run -- two `build.sh` invocations against the same
@@ -455,6 +459,77 @@ rm -rf /var/lib/apt/lists/*
 # back to plain GPIO use.
 log "Disabling dtoverlay=spi1-3cs (conflicts with e-ink RST on GPIO17)"
 sed -i 's/^dtoverlay=spi1-3cs/#dtoverlay=spi1-3cs/' "$BOOT_MNT/config.txt"
+
+# pwnghost.conf: runtime kill-switches on the FAT boot partition, so a
+# subsystem can be disabled by editing a text file from Windows -- one boot per
+# experiment, no rebuild, no reflash. This is the only control channel that
+# works on a device with no serial adapter and no SSH, and it is the companion
+# to the bootstage.txt breadcrumb trail the daemon writes to this same
+# partition (see crates/pwnghost-rs/src/bootcfg.rs).
+#
+# NOT overwritten if it already exists: on a re-flash the user's own bisect
+# settings are worth more than our defaults, and the daemon's own defaults are
+# already the safe ones if the file is missing entirely.
+if [ -f "$BOOTFILES_DIR/pwnghost.conf" ]; then
+    if [ -f "$BOOT_MNT/pwnghost.conf" ]; then
+        log "Keeping existing pwnghost.conf on boot partition"
+    else
+        log "Installing pwnghost.conf (boot-partition kill-switches) "
+        install -m 644 "$BOOTFILES_DIR/pwnghost.conf" "$BOOT_MNT/pwnghost.conf"
+    fi
+else
+    log "WARNING: $BOOTFILES_DIR/pwnghost.conf not found; daemon will fall back to built-in safe defaults"
+fi
+
+# Un-silence the HDMI console.
+#
+# The base image ships `quiet` in cmdline.txt, which suppresses kernel messages
+# on the console that `console=tty1` (already present) would otherwise display.
+# On a device that hangs hard, the last kernel line before the hang is the
+# single most informative artifact available -- and it is exactly what `quiet`
+# throws away. There is no serial adapter attached and journald is zram-backed,
+# so without this the HDMI output is the only live channel there is, and it was
+# being muted.
+#
+# `loglevel=8 ignore_loglevel` makes the kernel emit everything to the console,
+# so a brcmfmac/SDIO oops is distinguishable from a plain userspace stall by
+# photographing the screen. Cost is a noisier boot; that is a good trade while
+# the freeze is unexplained. Idempotent: safe to re-run on an already-built
+# image.
+log "Un-silencing kernel console (removing 'quiet', raising loglevel)"
+sed -i 's/[[:space:]]*\bquiet\b//g' "$BOOT_MNT/cmdline.txt"
+if ! grep -q 'ignore_loglevel' "$BOOT_MNT/cmdline.txt"; then
+    # cmdline.txt must remain a SINGLE line -- the bootloader ignores anything
+    # after the first newline, so append in place rather than with `echo >>`.
+    sed -i '1s/$/ loglevel=8 ignore_loglevel/' "$BOOT_MNT/cmdline.txt"
+fi
+
+# Escalation options for kernel-level capture, shipped COMMENTED OUT.
+#
+# These are deliberately not enabled by default: ramoops + a hardware watchdog
+# converts a freeze into an automatic reset, which is the right trade only once
+# someone has decided they want reset-loop behaviour over a frozen screen, and
+# the UART lines are useless without a USB-TTL adapter physically attached.
+# Shipping them commented means escalating is a Notepad edit on the FAT
+# partition rather than another full rebuild.
+if ! grep -q 'PWNGHOST DIAGNOSTIC OPTIONS' "$BOOT_MNT/config.txt"; then
+    log "Appending commented-out diagnostic options to config.txt"
+    cat >> "$BOOT_MNT/config.txt" <<'EOF'
+
+# ---- PWNGHOST DIAGNOSTIC OPTIONS (all disabled; uncomment to use) ----------
+# Serial console. cmdline.txt already carries console=serial0,115200, but the
+# UART is off, so a serial cable produces nothing until you uncomment these.
+# disable-bt moves the stable PL011 UART onto GPIO14/15.
+#enable_uart=1
+#dtoverlay=disable-bt
+#
+# Kernel panic capture across a reboot (ramoops.dtbo ships in this image).
+# Recovered output appears in /sys/fs/pstore on the next boot. Only useful in
+# combination with a watchdog reset -- pulling the power loses DRAM contents.
+#dtoverlay=ramoops
+# ---------------------------------------------------------------------------
+EOF
+fi
 
 # Replace the base image g_ether (RNDIS) gadget with our libcomposite NCM + ACM
 # gadget (overlay/usr/local/bin/pwnghost-usb-gadget.sh). RNDIS does not work on

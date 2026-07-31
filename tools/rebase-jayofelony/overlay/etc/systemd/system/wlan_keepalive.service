@@ -6,6 +6,12 @@ Wants=network.target
 # wlan0mon only exists once bettercap.service's ExecStartPre (monstart) has
 # brought it up -- start after that, not just after network.target.
 Requisite=bettercap.service
+# StartLimit* belong in [Unit], not [Service] -- putting them in [Service]
+# makes this systemd log "Unknown key name ... in section 'Service', ignoring"
+# and silently drops the limit (already hit for real on this hardware, see
+# pwnghost-rs.service). Bounds the retry loop described on RestartSec below.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -16,7 +22,13 @@ Type=simple
 # again now that `monstart` genuinely creates that interface.
 ExecStart=/usr/local/bin/wlan_keepalive wlan0mon 100
 Restart=always
-RestartSec=3
+# RestartSec raised from 3s. `Requisite=bettercap.service` fails immediately
+# whenever bettercap is not ALREADY active -- which is the case for the whole
+# of every bettercap auto-restart window -- so a 3s retry produced a tight
+# failure loop that sat just under systemd's default rate limiter and never
+# tripped it. 10s matches bettercap's own RestartSec so the two stop beating
+# against each other, and the explicit limit below bounds it outright.
+RestartSec=10
 Nice=10
 StandardOutput=journal
 StandardError=journal

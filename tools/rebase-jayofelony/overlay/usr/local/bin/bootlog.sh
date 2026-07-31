@@ -44,6 +44,25 @@ echo "serial gadget tty (the COM4 the host sees, if a serial function is bound):
 ls -l /dev/ttyGS* 2>/dev/null || echo "  (no /dev/ttyGS* serial gadget)"
 echo "gadget-related kernel messages:"
 dmesg 2>/dev/null | grep -iE 'dwc2|gadget|g_ether|rndis|cdc|ecm|ncm|configfs' | tail -30 || echo "  (dmesg unavailable)"
+echo "--- WiFi chip / nexmon firmware (BCM43436B0 SDIO) ---"
+echo "brcmfmac/nexmon/SDIO kernel messages:"
+dmesg 2>/dev/null | grep -iE 'brcmf|brcmfmac|nexmon|sdio|firmware' | tail -60 || echo "  (dmesg unavailable)"
+echo "brcmfmac module info:"
+modinfo brcmfmac 2>/dev/null | grep -iE 'filename|version|vermagic' || echo "  (modinfo brcmfmac failed)"
+echo "wlan0mon interface:"
+ip -d link show wlan0mon 2>/dev/null || echo "  (wlan0mon not present)"
+echo "regulatory domain (wifi-country.sh only marks itself done once this matches):"
+iw reg get 2>/dev/null | head -3 || echo "  (iw reg get failed)"
+echo "wifi-country.sh marker + journal:"
+cat /etc/pwnghost/.wifi-country-configured 2>/dev/null || echo "  (marker not written -- country not yet confirmed)"
+journalctl -u wifi-country --no-pager -n 20 2>/dev/null
+echo "channel-set failure count (brcmf_cfg80211_nexmon_set_channel, errno -110 = ETIMEDOUT = firmware unresponsive):"
+dmesg 2>/dev/null | grep -c "nexmon_set_channel.*failed" || echo "0"
+echo "first and last channel-set failure (pins WHEN the firmware started timing out, if at all):"
+dmesg 2>/dev/null | grep "nexmon_set_channel.*failed" | head -1
+dmesg 2>/dev/null | grep "nexmon_set_channel.*failed" | tail -1
+echo "recent bettercap/wlan_keepalive journal:"
+journalctl -u bettercap -u wlan_keepalive --no-pager -n 40 2>/dev/null || echo "  (journal unavailable)"
 echo "--- Bluetooth (tethering / pairing: 'forget device' = agent/pairing reject) ---"
 systemctl status bluetooth --no-pager 2>/dev/null | head -6 || echo "  (no bluetooth service)"
 echo "bt-agent (NoInputNoOutput pairing agent):"
@@ -66,6 +85,12 @@ pgrep -a bettercap || echo "bettercap not running"
 echo "--- Disk ---"
 df -h
 echo "=== End ==="
+
+# Flush to disk. Without this the whole dump sits in the vfat page cache (the
+# boot partition is mounted without `sync`) and is lost in exactly the scenario
+# it exists for -- a hang or a yanked power lead with no clean unmount. Costs
+# one sync on a file written once per boot.
+sync
 
 # Self-heal SSH if it's not actually listening -- cheap, safe: regenerate
 # host keys (covers the "keys went missing/corrupted" case) and restart.
