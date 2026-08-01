@@ -92,6 +92,7 @@ pub fn create_router(state: Arc<RwLock<AppState>>) -> Router {
     let open = Router::new()
         .route("/ws", get(websocket_handler))
         .route("/ws/terminal", get(terminal_ws_handler))
+        .route("/ws/logs", get(logs_ws_handler))
         .nest_service("/static", ServeDir::new(static_dir()));
 
     protected
@@ -205,6 +206,11 @@ async fn websocket_handler(
 /// `bash`. See `crate::terminal` for the full session lifecycle.
 async fn terminal_ws_handler(ws: WebSocketUpgrade) -> impl axum::response::IntoResponse {
     crate::terminal::terminal_handler(ws).await
+}
+
+/// Logs WebSocket upgrade handler -- streams live journalctl output to the browser.
+async fn logs_ws_handler(ws: WebSocketUpgrade) -> impl axum::response::IntoResponse {
+    crate::logstream::logstream_handler(ws).await
 }
 
 /// Index page handler
