@@ -636,7 +636,11 @@ function renderPlugins(list) {
 
     const row = document.createElement('div'); row.className = 'plugin-row';
     const meta = document.createElement('div'); meta.className = 'plugin-meta';
-    meta.innerHTML = `<div class="plugin-name">${escapeHtml(p.name)}${p.enabled ? '' : '<span class="badge">off</span>'}${p.last_error ? `<span class="badge err" title="${escapeHtml(p.last_error)}">error</span>` : ''}</div><div class="plugin-desc">${escapeHtml(PLUGIN_DESC[p.name] || '')}</div>`;
+    meta.innerHTML = `<div class="plugin-name">${escapeHtml(p.name)}${p.enabled ? '' : '<span class="badge">off</span>'}${p.last_error ? '<span class="badge err">error</span>' : ''}</div><div class="plugin-desc">${escapeHtml(PLUGIN_DESC[p.name] || '')}</div>`;
+    if (p.last_error) {
+      const errBadge = meta.querySelector('.badge.err');
+      if (errBadge) errBadge.title = p.last_error;
+    }
     row.appendChild(meta);
 
     const actions = document.createElement('div'); actions.className = 'plugin-actions';
