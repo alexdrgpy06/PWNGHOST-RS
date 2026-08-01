@@ -13,13 +13,18 @@
 
 use serde::Serialize;
 use std::path::PathBuf;
-use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+#[cfg(target_os = "linux")]
+use tokio::io::AsyncWriteExt;
+#[cfg(target_os = "linux")]
+use tokio::net::UnixStream;
+
 const CHANNEL_CAPACITY: usize = 256;
+#[cfg(target_os = "linux")]
 const RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(target_os = "linux")]
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Serialize)]
@@ -66,6 +71,13 @@ impl SidecarClient {
 
 /// Owns the actual connection: reconnects with a fixed backoff whenever the
 /// socket is missing or a write fails, otherwise drains the queue.
+///
+/// This is the real Linux implementation and the only one that ships -- the
+/// sidecar is a `pwnghost-plugind` Unix socket that only ever exists on the
+/// target hardware. Non-Linux hosts get the stub below purely so
+/// `cargo check`/`cargo test` succeed on dev machines that never run the
+/// actual binary.
+#[cfg(target_os = "linux")]
 async fn run(socket_path: PathBuf, mut rx: mpsc::Receiver<String>) {
     let mut stream: Option<UnixStream> = None;
     while let Some(line) = rx.recv().await {
@@ -97,6 +109,22 @@ async fn run(socket_path: PathBuf, mut rx: mpsc::Receiver<String>) {
                 stream = None;
             }
         }
+    }
+}
+
+/// Non-Linux stub: there is no Unix socket sidecar on this platform (this
+/// build only exists for `cargo check`/`cargo test` on a dev host such as
+/// Windows). Drain the channel so senders never block on a full queue, and
+/// log once that events are being discarded rather than attempting any real
+/// socket I/O.
+#[cfg(not(target_os = "linux"))]
+async fn run(socket_path: PathBuf, mut rx: mpsc::Receiver<String>) {
+    debug!(
+        "sidecar: no Unix socket support on this platform, {:?} will not be used; draining events",
+        socket_path
+    );
+    while let Some(_line) = rx.recv().await {
+        debug!("sidecar: dropping event, unsupported platform");
     }
 }
 
