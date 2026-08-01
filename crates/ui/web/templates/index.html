@@ -382,15 +382,13 @@
           </div>
         </div>
         <p class="note">
-          Combines on-device hashcat results (<code>pwncrack</code>) and the
-          remote <code>wpa-sec</code> potfile, deduped by BSSID. A network
-          shown by both is listed once, labelled with each source.
+          Cracked passwords from the remote <code>wpa-sec</code> potfile.
         </p>
         <div class="scroll-x"><table>
           <thead><tr><th>SSID</th><th>BSSID</th><th>Password</th><th>Source</th><th>Details</th><th>When</th></tr></thead>
           <tbody id="cracked-body"></tbody>
         </table></div>
-        <div class="empty" id="cracked-empty">Nothing cracked yet — needs pwncrack (hashcat + wordlist) or a configured wpa-sec api_key.</div>
+        <div class="empty" id="cracked-empty">Nothing cracked yet — needs a configured wpa-sec api_key.</div>
       </section>
     </div>
 
@@ -438,7 +436,6 @@ const PLUGIN_DESC = {
   memtemp: "Shows RAM/CPU-temperature on the display.",
   ohcapi: "Uploads hashes to OnlineHashCrack.",
   pisugarx: "PiSugar battery/UPS readouts.",
-  pwncrack: "On-device hashcat cracking of handshakes.",
   session_stats: "Persists per-session statistics.",
   ups_lite: "UPS-Lite battery readouts.",
   webcfg: "Web config bridge.",
@@ -456,9 +453,6 @@ const PLUGIN_OPTIONS = {
   wpa_sec: [
     { key: 'api_key', label: 'API key', secret: true },
     { key: 'api_url', label: 'API URL', placeholder: 'https://wpa-sec.stanev.org/' },
-  ],
-  pwncrack: [
-    { key: 'wordlist', label: 'Wordlist path', placeholder: '/usr/share/wordlists/rockyou.txt' },
   ],
   grid: [
     { key: 'api_url', label: 'Grid API URL', placeholder: 'https://api.opwngrid.com/api/v1/report' },

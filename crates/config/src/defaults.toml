@@ -204,9 +204,6 @@ enabled = false
 [plugins.pisugarx]
 enabled = false
 
-[plugins.pwncrack]
-enabled = false
-
 [plugins.session_stats]
 enabled = false
 

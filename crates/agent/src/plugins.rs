@@ -107,7 +107,6 @@ impl PluginManager {
         ("memtemp", include_str!("../../lua/memtemp.lua")),
         ("ohcapi", include_str!("../../lua/ohcapi.lua")),
         ("pisugarx", include_str!("../../lua/pisugarx.lua")),
-        ("pwncrack", include_str!("../../lua/pwncrack.lua")),
         ("session_stats", include_str!("../../lua/session_stats.lua")),
         ("ups_lite", include_str!("../../lua/ups_lite.lua")),
         ("webcfg", include_str!("../../lua/webcfg.lua")),

@@ -123,7 +123,7 @@ fn default_plugins() -> HashMap<String, PluginConfig> {
     // depends on optional hardware/tooling not every install has
     // (bt_tether, gpio_buttons, gps, memtemp, pisugarx, ups_lite), or is
     // otherwise not something every user wants running
-    // by default (logtail, pwncrack, session_stats). **Previously this
+    // by default (logtail, session_stats). **Previously this
     // whole function set every plugin to `enabled: true` unconditionally,
     // silently shipping upload plugins active with no credential set and
     // every optional-hardware plugin polling for hardware that usually
@@ -141,7 +141,6 @@ fn default_plugins() -> HashMap<String, PluginConfig> {
         "memtemp",
         "ohcapi",
         "pisugarx",
-        "pwncrack",
         "session_stats",
         "ups_lite",
         "wigle",
