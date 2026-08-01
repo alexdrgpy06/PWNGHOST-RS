@@ -43,6 +43,12 @@ pub enum BlueduckyCli {
         /// Inject into the local machine (no Bluetooth scan).
         #[arg(long)]
         local: bool,
+        /// Inject into a specific MAC instead of the auto-picked target --
+        /// e.g. one chosen via the web UI's scan + target picker (plan
+        /// 007). Skips the scan+score+cycle step entirely, same as --local
+        /// does for its synthetic target.
+        #[arg(long)]
+        target: Option<String>,
     },
     /// Show the current state (success counter, last action).
     Status,
@@ -98,7 +104,7 @@ pub async fn run_cli(cmd: &BlueduckyCli, config_path: &std::path::Path) -> Resul
             }
             Ok(0)
         }
-        BlueduckyCli::Inject { local } => {
+        BlueduckyCli::Inject { local, target } => {
             if !opts.enabled {
                 println!("blueducky: disabled ([plugins.blueducky].enabled = false), no-op");
                 return Ok(0);
@@ -110,6 +116,12 @@ pub async fn run_cli(cmd: &BlueduckyCli, config_path: &std::path::Path) -> Resul
                 Some(smart::Target {
                     mac: "00:00:00:00:00:00".into(),
                     name: "local".into(),
+                    rssi: None,
+                })
+            } else if let Some(mac) = target {
+                Some(smart::Target {
+                    mac: mac.clone(),
+                    name: "user-selected".into(),
                     rssi: None,
                 })
             } else {
@@ -196,6 +208,13 @@ async fn inject_once(
             if devices.is_empty() {
                 st.last_action = Some("scan-empty".into());
                 st.last_error = Some("no Bluetooth devices found".into());
+                st.record_attempt(state::AttemptRecord {
+                    target_mac: String::new(),
+                    target_name: String::new(),
+                    action: "scan-empty".into(),
+                    error: Some("no Bluetooth devices found".into()),
+                    unix_time: now_unix(),
+                });
                 store.save(&st)?;
                 return Err(anyhow::anyhow!("no Bluetooth devices found"));
             }
@@ -243,6 +262,13 @@ async fn inject_once(
             );
         }
     }
+    st.record_attempt(state::AttemptRecord {
+        target_mac: target.mac.clone(),
+        target_name: target.name.clone(),
+        action: st.last_action.clone().unwrap_or_default(),
+        error: st.last_error.clone(),
+        unix_time: now,
+    });
     store.save(&st)?;
     ok.map(|_| ())
 }
