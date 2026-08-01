@@ -56,6 +56,34 @@ local function detect_tool(name)
   return out ~= "" and out or nil
 end
 
+-- Returns true if I2C1 (BCM GPIO2/3, ALT0) is active per the boot config --
+-- either `/boot/firmware/config.txt` (bookworm layout) or `/boot/config.txt`
+-- (bullseye, this project's proven base image), whichever exists. GPIO3 is
+-- physically the PiSugar S button pin AND I2C1 SCL; if I2C1 is on, the
+-- kernel owns the line and `gpiomon` cannot claim it -- previously this
+-- failed completely silently (no error, no log, the button just never
+-- worked, not even a failure report). Checking first turns that into a
+-- specific, actionable message.
+local function i2c1_active()
+  for _, path in ipairs({ "/boot/firmware/config.txt", "/boot/config.txt" }) do
+    local f = io.open(path, "r")
+    if f then
+      local content = f:read("*a")
+      f:close()
+      for line in content:gmatch("[^\n]+") do
+        local trimmed = line:match("^%s*(.-)%s*$")
+        -- Only an uncommented dtparam line counts; `#dtparam=i2c_arm=on`
+        -- is explicitly disabled and must not trigger this warning.
+        if trimmed:match("^dtparam%s*=%s*i2c_arm%s*=%s*on") then
+          return true
+        end
+      end
+      return false
+    end
+  end
+  return false
+end
+
 -- Wraps a shell script block in single quotes for `sh -c '...'`, escaping
 -- any embedded single quote the standard POSIX way (close-quote,
 -- backslash-escaped-quote, reopen-quote). The watcher script below is a
@@ -74,6 +102,18 @@ local watcher_started = false
 function on_ready()
   local pin = tonumber(read_config_value("plugins.gpio_buttons", "pin")) or 3
   local long_press_secs = tonumber(read_config_value("plugins.gpio_buttons", "long_press_secs")) or 3
+
+  if pin == 3 and i2c1_active() then
+    io.stderr:write(
+      "[gpio_buttons] GPIO3 is also I2C1 SCL and I2C1 is active " ..
+      "(dtparam=i2c_arm=on) -- the kernel owns this line and gpiomon " ..
+      "cannot claim it. The button will not work until you either " ..
+      "disable I2C1 (comment out dtparam=i2c_arm=on in /boot/config.txt " ..
+      "if this device doesn't need it) or set [plugins.gpio_buttons] pin " ..
+      "to a GPIO not used by I2C1/SPI/the e-ink display.\n"
+    )
+    return true
+  end
 
   if not detect_tool("gpiomon") or not detect_tool("gpioget") then
     io.stderr:write("[gpio_buttons] gpiomon/gpioget not found on PATH, disabling (no-op)\n")
