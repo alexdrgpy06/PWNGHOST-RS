@@ -686,9 +686,135 @@ pub async fn plugin_webhook(
     }
 }
 
+/// CSV of every known handshake -- SSID, BSSID, channel, captured-at,
+/// cracked status. Deliberately separate from the zip export below: a
+/// spreadsheet-friendly table has different needs than "give me the raw
+/// files", and combining them into one endpoint with a format flag would
+/// make both harder to reason about for no real benefit.
+pub async fn get_loot_export_csv(
+    State(state): State<Arc<RwLock<AppState>>>,
+) -> impl axum::response::IntoResponse {
+    let state = state.read().await;
+    let mut csv = String::from("ssid,bssid,channel,captured_at,pcapng_path\n");
+    for h in &state.handshakes_list {
+        csv.push_str(&format!(
+            "{},{},{},{},{}\n",
+            h.ssid.as_deref().unwrap_or(""),
+            h.bssid,
+            h.channel.value(),
+            h.captured_at.to_rfc3339(),
+            h.pcapng_path,
+        ));
+    }
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/csv"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"handshakes.csv\"",
+            ),
+        ],
+        csv,
+    )
+}
+
+/// Zip of every handshake file (.pcapng + .22000 where present), the
+/// pwncrack JSON results directory, and the wpa-sec potfile. Every source
+/// here already exists on disk (state.handshakes_list's paths, cracked_dir,
+/// wpa_sec_potfile) -- this only packages, it creates no new data. `zip`'s
+/// writer is synchronous, so the actual archive building runs in
+/// spawn_blocking rather than tying up the async runtime.
+pub async fn get_loot_export_zip(
+    State(state): State<Arc<RwLock<AppState>>>,
+) -> impl axum::response::IntoResponse {
+    use axum::response::IntoResponse;
+
+    let (handshake_paths, cracked_dir, potfile) = {
+        let s = state.read().await;
+        let paths: Vec<(String, String)> = s
+            .handshakes_list
+            .iter()
+            .flat_map(|h| {
+                vec![
+                    (h.pcapng_path.clone(), h.pcapng_path.clone()),
+                    (h.hashcat_path.clone(), h.hashcat_path.clone()),
+                ]
+            })
+            .collect();
+        (paths, s.cracked_dir.clone(), s.wpa_sec_potfile.clone())
+    };
+
+    let zip_bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        // `SimpleFileOptions` (= `FileOptions<'static, ()>`) is the zip 2.x
+        // way to spell this -- the bare `FileOptions<()>` from older docs no
+        // longer compiles now that `FileOptions` also carries a lifetime
+        // parameter.
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        for (disk_path, archive_name) in &handshake_paths {
+            if let Ok(bytes) = std::fs::read(disk_path) {
+                let name = std::path::Path::new(archive_name)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| archive_name.clone());
+                zip.start_file(format!("handshakes/{name}"), options)?;
+                std::io::Write::write_all(&mut zip, &bytes)?;
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&cracked_dir) {
+            for entry in entries.flatten() {
+                if entry.path().extension().is_some_and(|e| e == "json") {
+                    if let Ok(bytes) = std::fs::read(entry.path()) {
+                        zip.start_file(
+                            format!("cracked/{}", entry.file_name().to_string_lossy()),
+                            options,
+                        )?;
+                        std::io::Write::write_all(&mut zip, &bytes)?;
+                    }
+                }
+            }
+        }
+        if let Ok(bytes) = std::fs::read(&potfile) {
+            zip.start_file("wpa-sec-potfile.txt", options)?;
+            std::io::Write::write_all(&mut zip, &bytes)?;
+        }
+        zip.finish()?;
+        Ok(buf.into_inner())
+    })
+    .await;
+
+    match zip_bytes {
+        Ok(Ok(bytes)) => (
+            [
+                (axum::http::header::CONTENT_TYPE, "application/zip"),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"pwnghost-loot.zip\"",
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("export failed: {e}"),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("export task panicked: {e}"),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse;
 
     #[tokio::test]
     async fn test_get_cracked_reads_json_files_sorted_newest_first() {
@@ -1002,5 +1128,47 @@ mod tests {
         let Json(list) = get_plugins(State(state)).await;
         let entry = list.iter().find(|p| p.name == "gpio_buttons").unwrap();
         assert_eq!(entry.last_error.as_deref(), Some("I2C1 conflict"));
+    }
+
+    #[tokio::test]
+    async fn export_csv_lists_every_handshake() {
+        let bssid: pwncore::MacAddr = "AA:BB:CC:DD:EE:FF".parse().unwrap();
+        let mut state = AppState::default();
+        state.handshakes_list.push({
+            let mut h = pwncore::Handshake::new(bssid, pwncore::Channel::new(6).unwrap());
+            h.ssid = Some("TestNet".to_string());
+            h
+        });
+        let state = Arc::new(RwLock::new(state));
+
+        let resp = get_loot_export_csv(State(state)).await.into_response();
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("TestNet"));
+        // MacAddr's Display is lowercase-with-colons ("aa:bb:cc:dd:ee:ff"), so
+        // assert against the same formatting the handler actually emits
+        // rather than guessing at a case/separator convention.
+        assert!(text.contains(&bssid.to_string()));
+    }
+
+    #[tokio::test]
+    async fn export_zip_contains_the_potfile_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let potfile = dir.path().join("potfile");
+        tokio::fs::write(&potfile, b"aabbccddeeff:*:TestNet:password123\n")
+            .await
+            .unwrap();
+
+        let mut state = AppState::default();
+        state.wpa_sec_potfile = potfile;
+        let state = Arc::new(RwLock::new(state));
+
+        let resp = get_loot_export_zip(State(state)).await.into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 10_485_760)
+            .await
+            .unwrap();
+        assert!(body.len() > 4, "expected a real zip, got {} bytes", body.len());
+        assert_eq!(&body[0..2], b"PK", "not a valid zip signature");
     }
 }

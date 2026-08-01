@@ -15,10 +15,10 @@ use tower_http::services::ServeDir;
 use tracing::info;
 
 use crate::api::{
-    get_blueducky, get_config, get_cracked, get_handshakes, get_peers, get_plugins, get_session,
-    get_stats_history, get_status, get_ui_frame, get_wpa_sec_cracked, plugin_webhook,
-    reboot_system, toggle_plugin, trigger_blueducky, update_config, update_plugin_options,
-    AppState,
+    get_blueducky, get_config, get_cracked, get_handshakes, get_loot_export_csv,
+    get_loot_export_zip, get_peers, get_plugins, get_session, get_stats_history, get_status,
+    get_ui_frame, get_wpa_sec_cracked, plugin_webhook, reboot_system, toggle_plugin,
+    trigger_blueducky, update_config, update_plugin_options, AppState,
 };
 
 /// Create the web application router
@@ -42,6 +42,8 @@ pub fn create_router(state: Arc<RwLock<AppState>>) -> Router {
         .route("/api/stats/history", get(get_stats_history))
         .route("/api/cracked", get(get_cracked))
         .route("/api/wpa-sec/cracked", get(get_wpa_sec_cracked))
+        .route("/api/loot/export.zip", get(get_loot_export_zip))
+        .route("/api/loot/export.csv", get(get_loot_export_csv))
         .route("/api/plugins", get(get_plugins))
         .route("/api/plugins/:name/toggle", post(toggle_plugin))
         .route("/api/plugins/:name/options", post(update_plugin_options))
