@@ -17,6 +17,7 @@ agent = { path = "../agent" }
 fw-patcher = { path = "../fw-patcher" }
 bettercap = { path = "../bettercap" }
 radio = { path = "../radio" }
+blueducky = { path = "../blueducky" }
 rl-agent = { path = "../rl-agent" }
 ui = { path = "../ui" }
 

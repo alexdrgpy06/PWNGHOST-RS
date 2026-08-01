@@ -429,6 +429,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "blueducky"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "config",
+ "libc",
+ "radio",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "bstr"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2168,6 +2184,7 @@ dependencies = [
  "agent",
  "anyhow",
  "bettercap",
+ "blueducky",
  "clap",
  "config",
  "fw-patcher",

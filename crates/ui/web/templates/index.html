@@ -221,6 +221,7 @@
     <div class="brandrow">
       <h1>PWNGHOST<span class="sub">-RS</span> <span class="sub" id="agent-name"></span></h1>
       <div class="conn"><span class="dot" id="conn-dot"></span><span id="conn-text">connecting…</span></div>
+      <button class="btn" id="bd-trigger" title="Trigger blueducky inject (BLE keystroke injection)">rickroll</button>
       <button class="btn" id="reboot-btn" title="Reboot the device">reboot</button>
     </div>
     <nav class="tabs" id="tabs">
@@ -259,6 +260,7 @@
         <div class="card"><div class="k">CPU Temp</div><div class="v" id="cpu-temp">—</div></div>
         <div class="card"><div class="k">RAM</div><div class="v" id="ram">—</div></div>
         <div class="card"><div class="k">Battery</div><div class="v" id="battery">—</div></div>
+        <div class="card" title="Successful blueducky rickrolls (also shown on the e-ink mode slot after a trigger)"><div class="k">Rickrolls</div><div class="v" id="rickrolls">—</div></div>
       </div>
 
       <section>
@@ -741,6 +743,7 @@ async function loadStatus() { try { const r = await fetch('/api/status'); if (!r
 async function loadPeers() { try { const r = await fetch('/api/peers'); if (!r.ok) return; renderPeers(await r.json()); } catch (e) {} }
 async function loadHandshakes() { try { const r = await fetch('/api/handshakes'); if (!r.ok) return; renderHandshakes(await r.json()); } catch (e) {} }
 async function loadConfig() { try { const r = await fetch('/api/config'); if (!r.ok) return; renderConfig(await r.json()); } catch (e) {} }
+async function loadBlueducky() { try { const r = await fetch('/api/blueducky'); if (!r.ok) return; const s = await r.json(); set('rickrolls', s.success_count ?? 0); const t = $('bd-trigger'); t.title = (s.last_action) ? `last: ${s.last_action} → ${s.last_target_name || s.last_target_mac || '?'} — click to trigger again` : 'Trigger blueducky inject (BLE keystroke injection)'; } catch (e) {} }
 
 $('peers-refresh').addEventListener('click', loadPeers);
 $('hs-refresh').addEventListener('click', loadHandshakes);
@@ -756,6 +759,9 @@ $('reboot-btn').addEventListener('click', () => {
   fetch('/api/reboot', { method: 'POST' }).catch(() => {});
   $('reboot-btn').disabled = true;
   $('reboot-btn').textContent = 'rebooting…';
+});
+$('bd-trigger').addEventListener('click', () => {
+  fetch('/api/blueducky', { method: 'POST' }).catch(() => {});
 });
 
 /* ---------- WebSocket live ---------- */
@@ -793,7 +799,7 @@ $('ui').addEventListener('error', () => { $('live-hint').textContent = 'display 
 $('ui').addEventListener('load', () => { $('live-hint').textContent = 'the actual e-ink frame'; });
 
 // boot
-loadStatus(); loadPeers(); loadHandshakes(); loadConfig(); loadedTabs.config = true;
+loadStatus(); loadPeers(); loadHandshakes(); loadConfig(); loadBlueducky(); setInterval(loadBlueducky, 5000); loadedTabs.config = true;
 refreshUiFrame(); setInterval(refreshUiFrame, 1000);
 connectWs();
 </script>

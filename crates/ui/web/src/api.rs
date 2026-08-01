@@ -1,11 +1,11 @@
 //! REST API endpoints for Web UI
 
+use axum::body::Bytes;
 use axum::{
     extract::{Path, State},
     http::{Method, StatusCode},
     Json,
 };
-use axum::body::Bytes;
 use pwncore::AccessPoint;
 use serde::Serialize;
 use std::sync::Arc;
@@ -447,6 +447,40 @@ pub async fn reboot_system() -> Json<serde_json::Value> {
     }
 }
 
+/// Blueducky state file (written by `pwnghost-rs blueducky inject`).
+const BLUEDUCKY_STATE_PATH: &str = "/var/tmp/pwnghost/blueducky.json";
+
+/// Current blueducky state: success counter, last action/target/time.
+/// Raw JSON passthrough (the web crate doesn't depend on the blueducky
+/// lib -- the state file is the contract). Empty object when absent.
+pub async fn get_blueducky() -> Json<serde_json::Value> {
+    let raw = tokio::fs::read_to_string(BLUEDUCKY_STATE_PATH)
+        .await
+        .unwrap_or_default();
+    match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(v) => Json(v),
+        Err(_) => Json(serde_json::json!({})),
+    }
+}
+
+/// Trigger a blueducky inject now (same path as the PiSugar button's
+/// short-press). Spawns our own binary's `blueducky inject` subcommand
+/// detached; the CLI self-gates on `[plugins.blueducky].enabled`.
+pub async fn trigger_blueducky() -> Json<serde_json::Value> {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return Json(serde_json::json!({"status": "error", "message": e.to_string()})),
+    };
+    match tokio::process::Command::new(exe)
+        .arg("blueducky")
+        .arg("inject")
+        .spawn()
+    {
+        Ok(_) => Json(serde_json::json!({"status": "ok", "message": "blueducky inject started"})),
+        Err(e) => Json(serde_json::json!({"status": "error", "message": e.to_string()})),
+    }
+}
+
 /// Request sent from the webhook route to the agent's main loop.
 /// The agent task processes this on its own thread (where `PluginManager`
 /// lives) and sends the response back via `reply`.
@@ -595,9 +629,11 @@ pub async fn plugin_webhook(
     }
     // Timeout after 30s to prevent hung requests if plugin misbehaves
     match timeout(Duration::from_secs(30), reply_rx).await {
-        Ok(Ok((status, response))) => {
-            (StatusCode::from_u16(status).unwrap_or(StatusCode::OK), response).into_response()
-        }
+        Ok(Ok((status, response))) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+            response,
+        )
+            .into_response(),
         Ok(Err(_)) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "Webhook reply cancelled".to_string(),

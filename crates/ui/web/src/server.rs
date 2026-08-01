@@ -15,9 +15,9 @@ use tower_http::services::ServeDir;
 use tracing::info;
 
 use crate::api::{
-    get_config, get_cracked, get_handshakes, get_peers, get_plugins, get_session, get_status,
-    get_ui_frame, get_wpa_sec_cracked, plugin_webhook, reboot_system, toggle_plugin,
-    update_config, update_plugin_options, AppState,
+    get_blueducky, get_config, get_cracked, get_handshakes, get_peers, get_plugins, get_session,
+    get_status, get_ui_frame, get_wpa_sec_cracked, plugin_webhook, reboot_system, toggle_plugin,
+    trigger_blueducky, update_config, update_plugin_options, AppState,
 };
 
 /// Create the web application router
@@ -46,6 +46,7 @@ pub fn create_router(state: Arc<RwLock<AppState>>) -> Router {
         // Accept any HTTP method (GET, POST, etc.) so Lua plugins can
         // define REST-style handlers without method restrictions.
         .route("/api/plugins/:name/webhook/*path", any(plugin_webhook))
+        .route("/api/blueducky", get(get_blueducky).post(trigger_blueducky))
         .route("/api/reboot", post(reboot_system))
         // Live e-ink frame as PNG, polled ~1s by the dashboard -- the same
         // "live view" real pwnagotchi serves at `/ui`.

@@ -1,9 +1,9 @@
 -- gpio_buttons plugin: PiSugar S button (or any momentary active-low
 -- button) on a configurable GPIO line. Long-press triggers a safe
--- shutdown; short-press is detected/logged only (no action bound -- see
--- REWORK_PLAN.md Workstream F, the "cycle an info screen" option was
--- deliberately rejected to keep the display pixel-identical to real
--- pwnagotchi's single fixed layout, which has no multi-screen concept).
+-- shutdown; short-press triggers the blueducky BLE keystroke-injection
+-- CLI (`pwnghost-rs blueducky inject`), which self-gates on
+-- `[plugins.blueducky].enabled` -- a disabled plugin makes the short
+-- press a fast no-op, so the gate lives in exactly one place.
 --
 -- Hardware note (PiSugar S specifically): the button shares BCM GPIO3 with
 -- I2C1 SCL. PiSugar's own docs require the board's "auto power-on" switch
@@ -81,10 +81,11 @@ function on_ready()
   end
 
   -- Blocks (near-zero CPU) waiting for a falling edge -- the button press
-  -- itself. Sleeping `long_press_secs` then re-checking the raw level is a
-  -- simple, robust way to classify "still held" without needing precise
-  -- edge-timestamp arithmetic in shell. A short press releases before the
-  -- sleep ends and is a no-op; a qualifying long press shuts down
+  -- itself. The press is then classified by polling the raw level once per
+  -- second: a release before `long_press_secs` elapsed is a SHORT press
+  -- (triggers blueducky inject -- self-gating on the plugin's enabled
+  -- flag, so a disabled blueducky makes it a no-op), while the line still
+  -- being held low after `long_press_secs` is a LONG press that shuts down
   -- immediately rather than waiting for release.
   --
   -- Flag syntax targets libgpiod 1.6.x's `gpiomon`/`gpioget` (what this
@@ -97,9 +98,17 @@ function on_ready()
   local watcher = string.format(
     [[while true; do
         gpiomon --num-events=1 --falling-edge %s %d >/dev/null 2>&1
-        sleep %d
-        state=$(gpioget %s %d 2>/dev/null)
-        if [ "$state" = "0" ]; then
+        held=1; released=0
+        while [ $held -le %d ]; do
+          sleep 1
+          if [ "$(gpioget %s %d 2>/dev/null)" = "1" ]; then released=1; break; fi
+          held=$((held+1))
+        done
+        if [ "$released" = "1" ]; then
+          # Short press: blueducky inject (no-op when the plugin is
+          # disabled -- the CLI checks [plugins.blueducky].enabled itself).
+          pwnghost-rs blueducky inject >/dev/null 2>&1 &
+        else
           logger -t pwnghost-gpio_buttons "long press on GPIO%d, shutting down" 2>/dev/null
           systemctl poweroff 2>/dev/null || poweroff 2>/dev/null
           break
@@ -111,7 +120,7 @@ function on_ready()
   if ok then
     watcher_started = true
     io.stderr:write(string.format(
-      "[gpio_buttons] watching GPIO%d, long-press (>=%ds) triggers safe shutdown\n",
+      "[gpio_buttons] watching GPIO%d, long-press (>=%ds) shuts down, short-press triggers blueducky inject\n",
       pin, long_press_secs
     ))
   else

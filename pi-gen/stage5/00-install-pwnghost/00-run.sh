@@ -132,6 +132,16 @@ enabled = true
 [plugins.grid]
 enabled = true
 
+[plugins.blueducky]
+enabled = false
+payload = """GUI
+DELAY 500
+STRING https://www.youtube.com/watch?v=dQw4w9WgXcQ
+ENTER"""
+scan_seconds = 8
+cooldown_secs = 60
+max_targets = 10
+
 [plugins.webcfg]
 enabled = true
 CONFIG_EOF

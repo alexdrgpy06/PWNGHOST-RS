@@ -144,6 +144,22 @@ enabled = true
 [plugins.bt_tether]
 enabled = false
 
+# Off by default -- BLE HID keystroke injection (BlueDucky-style "BT
+# rubber ducky"). Triggered by the PiSugar button short-press and/or the
+# WebUI. Scans nearby Bluetooth devices, cycles through connectable
+# targets (phones score highest), and injects the payload -- by default
+# opening the YouTube rickroll on the target. Requires bluez + a BT
+# radio; shares the adapter with bt_tether (profiles multiplex).
+[plugins.blueducky]
+enabled = false
+payload = """GUI
+DELAY 500
+STRING https://www.youtube.com/watch?v=dQw4w9WgXcQ
+ENTER"""
+scan_seconds = 8
+cooldown_secs = 60
+max_targets = 10
+
 [plugins.cache]
 enabled = true
 

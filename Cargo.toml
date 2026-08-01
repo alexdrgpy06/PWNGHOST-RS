@@ -6,6 +6,7 @@ members = [
     "crates/bettercap",
     "crates/config",
     "crates/agent",
+    "crates/blueducky",
     "crates/rl-agent",
     "crates/radio",
     "crates/ui/display",

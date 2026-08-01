@@ -1,4 +1,4 @@
-﻿//! Configuration schema for PWNGHOST-RS
+//! Configuration schema for PWNGHOST-RS
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -135,6 +135,7 @@ fn default_plugins() -> HashMap<String, PluginConfig> {
     // source of truth).**
     for name in [
         "bt_tether",
+        "blueducky",
         "gps",
         "logtail",
         "memtemp",
@@ -154,6 +155,25 @@ fn default_plugins() -> HashMap<String, PluginConfig> {
             },
         );
     }
+    // blueducky: opt-in (BLE HID keystroke injection, button/WebUI
+    // triggered). Default payload opens YouTube (the rickroll).
+    let mut blueducky_options = HashMap::new();
+    blueducky_options.insert(
+        "payload".to_string(),
+        serde_json::Value::String(
+            "GUI\nDELAY 500\nSTRING https://www.youtube.com/watch?v=dQw4w9WgXcQ\nENTER".to_string(),
+        ),
+    );
+    blueducky_options.insert("scan_seconds".to_string(), serde_json::Value::from(8));
+    blueducky_options.insert("cooldown_secs".to_string(), serde_json::Value::from(60));
+    blueducky_options.insert("max_targets".to_string(), serde_json::Value::from(10));
+    plugins.insert(
+        "blueducky".to_string(),
+        PluginConfig {
+            enabled: false,
+            options: blueducky_options,
+        },
+    );
     // gpio_buttons: opt-in (needs a physical button wired up), with the
     // PiSugar S button's GPIO3 as the default pin -- see gpio_buttons.lua's
     // doc comment for the hardware caveat (shares I2C1 SCL).
@@ -1003,6 +1023,7 @@ mod tests {
             "wigle",
             "ohcapi",
             "bt_tether",
+            "blueducky",
             "gpio_buttons",
             "gps",
             "pisugarx",

@@ -100,6 +100,24 @@ struct Args {
     /// runtime without touching the config file.
     #[arg(short, long)]
     manual: bool,
+
+    /// BlueDucky subcommands (BLE HID keystroke injection). When present,
+    /// the daemon does not start -- the subcommand runs and exits.
+    #[command(subcommand)]
+    cmd: Option<Command>,
+}
+
+/// Top-level CLI subcommands. `blueducky` wraps the injection CLI so the
+/// invocations stay namespaced: `pwnghost-rs blueducky inject` (as wired
+/// in gpio_buttons.lua and the WebUI trigger).
+#[derive(Debug, Clone, clap::Subcommand)]
+enum Command {
+    /// BLE HID keystroke injection (BlueDucky-style). Self-gates on
+    /// `[plugins.blueducky].enabled`.
+    Blueducky {
+        #[command(subcommand)]
+        cmd: blueducky::BlueduckyCli,
+    },
 }
 
 /// Read the MAC address of `iface` from sysfs, for use as our mesh identity.
@@ -265,9 +283,46 @@ fn read_mem_percent() -> Option<f32> {
     Some((total - avail) / total * 100.0)
 }
 
+/// Short action code for the e-ink mode slot from the blueducky state
+/// file, but ONLY while the last attempt is fresh (<60s) -- otherwise the
+/// slot falls back to AUTO. `RL{n}` = n successful rickrolls (the
+/// persistent counter, capped at 99 to fit the 4-char slot at x=225);
+/// `ERR` = last inject failed; `NONE` = scan found no targets; `SND` =
+/// inject in progress. `None` when the state file is absent/unparseable
+/// (also covers the Windows dev box) or the attempt is stale. One small
+/// file read per ~1s display tick, same cost class as the readers above.
+fn blueducky_mode_code() -> Option<String> {
+    const FRESH_SECS: u64 = 60;
+    let store = blueducky::state::StateStore::new(blueducky::DEFAULT_STATE_PATH);
+    let st: blueducky::state::BlueduckyState = store.load().ok()??;
+    let last = st.last_attempt_unix?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    if now.saturating_sub(last) >= FRESH_SECS {
+        return None;
+    }
+    match st.last_action.as_deref() {
+        Some("rickroll") => Some(format!("RL{}", st.success_count.min(99))),
+        Some("failed") => Some("ERR".to_string()),
+        Some("scan-empty") => Some("NONE".to_string()),
+        Some(_) => Some("SND".to_string()),
+        None => None,
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+
+    // BlueDucky subcommand mode: run and exit before any daemon init
+    // (no logging, no bettercap, no display). The CLI self-gates on
+    // `[plugins.blueducky].enabled`, so a disabled plugin is a fast no-op.
+    if let Some(Command::Blueducky { cmd }) = &args.cmd {
+        let code = blueducky::run_cli(cmd, &args.config).await?;
+        std::process::exit(code);
+    }
 
     // Config has to load before logging is initialized -- the log file
     // path comes from `config.toml`'s `[main.log] path`. Previously
@@ -374,7 +429,10 @@ async fn main() -> anyhow::Result<()> {
     // subsystem is touched, so the switches are in effect for everything below
     // and the trail records how far we get even if the box hangs hard.
     bootcfg::begin_trail();
-    bootcfg::breadcrumb(&format!("start: pwnghost-rs v{}", env!("CARGO_PKG_VERSION")));
+    bootcfg::breadcrumb(&format!(
+        "start: pwnghost-rs v{}",
+        env!("CARGO_PKG_VERSION")
+    ));
     let boot_cfg = bootcfg::BootCfg::load();
     info!(
         "Boot config: display={} fw_monitor={} healer_rebuild={}",
@@ -573,8 +631,7 @@ async fn main() -> anyhow::Result<()> {
     // Webhook channel: bridges web server requests to the agent's main
     // loop thread, where `PluginManager` lives. Buffer 32 requests to
     // absorb brief bursts without backpressuring the HTTP handler.
-    let (webhook_tx, mut webhook_rx) =
-        tokio::sync::mpsc::channel::<WebhookRequest>(32);
+    let (webhook_tx, mut webhook_rx) = tokio::sync::mpsc::channel::<WebhookRequest>(32);
     if let Some(ref state_arc) = web_state {
         let mut state = state_arc.write().await;
         state.webhook_tx = Some(webhook_tx);
@@ -640,7 +697,11 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     "heuristic policy"
                 },
-                if using_model { "RL-driven" } else { "deterministic heuristic" }
+                if using_model {
+                    "RL-driven"
+                } else {
+                    "deterministic heuristic"
+                }
             );
         }
         Err(e) => warn!(
@@ -767,6 +828,10 @@ async fn main() -> anyhow::Result<()> {
         // ticks (the forced-refresh fallback), which read as a static, ghosting
         // panel on real hardware.
         face: String,
+        // The mode slot text (MANU/AUTO/blueducky action code). Included so
+        // a fresh blueducky action (or its 60s expiry back to AUTO) pushes
+        // a panel refresh instead of waiting for the 30-tick forced one.
+        mode: String,
     }
     let mut last_display = DisplaySnap::default();
     let mut display_force = 0u32;
@@ -1270,7 +1335,15 @@ async fn main() -> anyhow::Result<()> {
                     let stats = agent.personality.stats();
                     let phrase = agent.current_phrase().to_string();
                     let aps_count = agent.aps_count();
-                    let mode = if manual { "MANU" } else { "AUTO" };
+                    let mode = if manual {
+                        "MANU".to_string()
+                    } else {
+                        // AUTO slot now doubles as the "what the device just
+                        // did" sector: a fresh blueducky action (RL counter /
+                        // ERR / NONE / SND) replaces the otherwise-stale AUTO
+                        // text for 60s, then it reverts. Manual still wins.
+                        blueducky_mode_code().unwrap_or_else(|| "AUTO".to_string())
+                    };
                     let peers: Vec<pwncore::Peer> = mesh_manager
                         .active_peers()
                         .await
@@ -1366,6 +1439,7 @@ async fn main() -> anyhow::Result<()> {
                             .as_ref()
                             .map(|(f, l)| (f.clone(), l.clone())),
                         face: face.to_string(),
+                        mode: mode.clone(),
                     };
                     let dirty = snap != last_display || display_force >= 30;
                     if dirty {
@@ -1402,7 +1476,7 @@ async fn main() -> anyhow::Result<()> {
                             stats.handshakes,
                             stats.level,
                             stats.xp,
-                            mode,
+                            &mode,
                             friend
                                 .as_ref()
                                 .map(|(face, line)| (face.as_str(), line.as_str())),
