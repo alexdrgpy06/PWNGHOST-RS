@@ -1502,9 +1502,12 @@ async fn main() -> anyhow::Result<()> {
                 // Auto-tune closed loop: any plugin that set
                 // tune_hop_recon_time/tune_min_recon_time/tune_max_recon_time
                 // during on_epoch gets its suggestion applied now, clamped
-                // by Personality::apply_tuning. Multiple plugins requesting
-                // conflicting values: last one wins (see
-                // PluginManager::tune_requests's doc comment).
+                // by Personality::apply_tuning. tune_requests() iterates a
+                // HashMap, so if multiple plugins request conflicting values
+                // in the same epoch, which one actually applies is arbitrary
+                // -- plugin authors should not rely on load order for
+                // precedence (see PluginManager::tune_requests's doc
+                // comment).
                 for (plugin_name, request) in agent.plugins.tune_requests() {
                     debug!(
                         "applying tune request from plugin '{}': {:?}",
