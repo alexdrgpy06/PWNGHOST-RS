@@ -89,21 +89,31 @@ async fn handle_terminal(socket: WebSocket) {
     });
 
     // WebSocket -> PTY: the browser sends keystrokes as Binary/Text frames;
-    // written straight to the PTY's stdin.
+    // written straight to the PTY's stdin. Each write goes through
+    // spawn_blocking since the writer is a blocking std::io::Write and a
+    // stalled write (large paste, suspended foreground process) must not
+    // stall a shared tokio worker.
     while let Some(Ok(msg)) = ws_rx.next().await {
-        use std::io::Write;
         let bytes = match msg {
             Message::Binary(b) => b,
             Message::Text(t) => t.into_bytes(),
             Message::Close(_) => break,
             _ => continue,
         };
-        if pty_writer.write_all(&bytes).is_err() {
-            break;
+        let write = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let result = pty_writer.write_all(&bytes);
+            (pty_writer, result)
+        })
+        .await;
+        match write {
+            Ok((w, Ok(()))) => pty_writer = w,
+            _ => break,
         }
     }
 
     debug!("terminal: session ending, killing shell");
     let _ = child.kill();
+    let _ = tokio::task::spawn_blocking(move || child.wait()).await;
     forward_out.abort();
 }
