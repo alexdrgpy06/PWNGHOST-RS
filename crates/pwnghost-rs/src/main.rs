@@ -1534,7 +1534,16 @@ async fn main() -> anyhow::Result<()> {
                             agent.plugins.last_error(&name).map(|e| (name, e))
                         })
                         .collect();
-                    state_arc.write().await.plugin_errors = errors;
+                    let history: Vec<serde_json::Value> = agent
+                        .epoch_tracker
+                        .history()
+                        .iter()
+                        .filter_map(|e| serde_json::to_value(e).ok())
+                        .collect();
+
+                    let mut guard = state_arc.write().await;
+                    guard.plugin_errors = errors;
+                    guard.stats_history = history;
                 }
 
                 // Auto-tune closed loop: any plugin that set

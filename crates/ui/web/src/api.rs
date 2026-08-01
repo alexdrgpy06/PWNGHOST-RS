@@ -433,6 +433,16 @@ pub async fn get_status(State(state): State<Arc<RwLock<AppState>>>) -> Json<Stat
     })
 }
 
+/// Epoch history for the Stats tab -- a pre-serialized snapshot of
+/// `agent::EpochTracker::history()`, copied into AppState by main.rs each
+/// epoch. See this task's design note for why it's `serde_json::Value`
+/// rather than a named type.
+pub async fn get_stats_history(
+    State(state): State<Arc<RwLock<AppState>>>,
+) -> Json<Vec<serde_json::Value>> {
+    Json(state.read().await.stats_history.clone())
+}
+
 /// Reboots the device via `systemctl reboot` -- goes through the same
 /// systemd shutdown path (and this project's own system-shutdown hook,
 /// `safe-shutdown.sh`, that flushes the zram-backed log/data mounts first)
@@ -520,6 +530,10 @@ pub struct AppState {
     /// follows the same "main loop copies a snapshot into shared state"
     /// pattern already used for `peers`/`handshakes_list`.
     pub plugin_errors: std::collections::HashMap<String, String>,
+    /// Snapshot of `agent::EpochTracker::history()`, pre-serialized by
+    /// main.rs each epoch (see the design note on get_stats_history for why
+    /// this crosses the ui-web/agent boundary as JSON, not a shared type).
+    pub stats_history: Vec<serde_json::Value>,
     pub config: config::PwnConfig,
     pub cpu_temp: Option<f32>,
     pub ram_used: u64,
@@ -567,6 +581,7 @@ impl Default for AppState {
             peers: Vec::new(),
             handshakes_list: Vec::new(),
             plugin_errors: std::collections::HashMap::new(),
+            stats_history: Vec::new(),
             config: config::PwnConfig::default(),
             cpu_temp: None,
             ram_used: 0,
@@ -956,6 +971,17 @@ mod tests {
         assert!(!list[0].enabled);
         assert_eq!(list[1].name, "zeta");
         assert!(list[1].enabled);
+    }
+
+    #[tokio::test]
+    async fn get_stats_history_returns_what_state_holds() {
+        let mut state = AppState::default();
+        state.stats_history = vec![serde_json::json!({"epoch": 1, "handshakes_this_epoch": 2})];
+        let state = Arc::new(RwLock::new(state));
+
+        let Json(history) = get_stats_history(State(state)).await;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["epoch"], 1);
     }
 
     #[tokio::test]

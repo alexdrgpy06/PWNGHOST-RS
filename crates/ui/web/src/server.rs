@@ -16,8 +16,9 @@ use tracing::info;
 
 use crate::api::{
     get_blueducky, get_config, get_cracked, get_handshakes, get_peers, get_plugins, get_session,
-    get_status, get_ui_frame, get_wpa_sec_cracked, plugin_webhook, reboot_system, toggle_plugin,
-    trigger_blueducky, update_config, update_plugin_options, AppState,
+    get_stats_history, get_status, get_ui_frame, get_wpa_sec_cracked, plugin_webhook,
+    reboot_system, toggle_plugin, trigger_blueducky, update_config, update_plugin_options,
+    AppState,
 };
 
 /// Create the web application router
@@ -38,6 +39,7 @@ pub fn create_router(state: Arc<RwLock<AppState>>) -> Router {
         .route("/api/config", get(get_config).post(update_config))
         .route("/api/peers", get(get_peers))
         .route("/api/handshakes", get(get_handshakes))
+        .route("/api/stats/history", get(get_stats_history))
         .route("/api/cracked", get(get_cracked))
         .route("/api/wpa-sec/cracked", get(get_wpa_sec_cracked))
         .route("/api/plugins", get(get_plugins))
