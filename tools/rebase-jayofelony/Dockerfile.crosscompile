@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Cross-compile pwnghost-rs for the rebase-jayofelony pipeline, targeting
 # an OLDER glibc baseline (Debian bullseye, glibc 2.31) than
 # Dockerfile.builder's own bookworm base (glibc ~2.36).
@@ -81,15 +82,26 @@ COPY . /workspace
 
 # Same feature flags as Dockerfile.builder -- without hardware/linux-gpio,
 # display/GPIO fall back to no-op backends.
-RUN . "$HOME/.cargo/env" && \
+#
+# Cache mounts (registry + git + target) so a `docker build` invocation
+# that gets cut off partway (this build genuinely runs long -- three full
+# --release --workspace builds at CARGO_BUILD_JOBS=2) doesn't lose all
+# downloaded crates/compiled dependency artifacts on the next attempt.
+# Cache mount contents persist across separate `docker build` invocations
+# even when a build is cancelled mid-RUN (unlike the image layer cache,
+# which only commits once a RUN instruction fully completes) -- ordinary
+# image-layer caching alone made every retry restart from absolute zero.
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
+    --mount=type=cache,target=/workspace/target \
+    . "$HOME/.cargo/env" && \
     cargo build --release --target arm-unknown-linux-gnueabihf --workspace \
         --features pwnghost-rs/hardware --features pwnghost-rs/linux-gpio && \
     cargo build --release --target armv7-unknown-linux-gnueabihf --workspace \
         --features pwnghost-rs/hardware --features pwnghost-rs/linux-gpio && \
     cargo build --release --target aarch64-unknown-linux-gnu --workspace \
-        --features pwnghost-rs/hardware --features pwnghost-rs/linux-gpio
-
-RUN mkdir -p /workspace/artifacts/arm-unknown-linux-gnueabihf /workspace/artifacts/armv7-unknown-linux-gnueabihf /workspace/artifacts/aarch64-unknown-linux-gnu && \
+        --features pwnghost-rs/hardware --features pwnghost-rs/linux-gpio && \
+    mkdir -p /workspace/artifacts/arm-unknown-linux-gnueabihf /workspace/artifacts/armv7-unknown-linux-gnueabihf /workspace/artifacts/aarch64-unknown-linux-gnu && \
     cp /workspace/target/arm-unknown-linux-gnueabihf/release/pwnghost-rs /workspace/artifacts/arm-unknown-linux-gnueabihf/ && \
     cp /workspace/target/armv7-unknown-linux-gnueabihf/release/pwnghost-rs /workspace/artifacts/armv7-unknown-linux-gnueabihf/ && \
     cp /workspace/target/aarch64-unknown-linux-gnu/release/pwnghost-rs /workspace/artifacts/aarch64-unknown-linux-gnu/

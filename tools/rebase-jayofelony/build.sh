@@ -411,16 +411,12 @@ install -m 755 "$ARTIFACTS_DIR/$RUST_TARGET/wlan_keepalive" "$ROOT_MNT/usr/local
 # fix). Staged into $ARTIFACTS_DIR/static the same way the cross-compiled
 # binaries above are staged before build.sh runs (see this task's own
 # manual step below) -- $ARTIFACTS_DIR is outside the Docker bind mount's
-# reach otherwise, same constraint plan 004 hit with plugind/.
+# reach otherwise.
 if [ -d "$ARTIFACTS_DIR/static" ]; then
     cp -r "$ARTIFACTS_DIR/static" "$ROOT_MNT/usr/local/bin/static"
 else
     echo "build.sh: WARN $ARTIFACTS_DIR/static missing -- /static/* will 404 on this image" >&2
 fi
-log "Installing pwnghost-plugind (Python sidecar)"
-install -d -m 755 "$ROOT_MNT/opt/pwnghost-plugind"
-cp -r "$WORK_DIR/plugind/pwnghost_plugind" "$ROOT_MNT/opt/pwnghost-plugind/"
-install -d -m 755 "$ROOT_MNT/etc/pwnghost/plugins"
 fi
 
 # AngryOxide is no longer part of this image (Phase 1 of the rework
@@ -455,15 +451,8 @@ export DEBIAN_FRONTEND=noninteractive
 # in a row. Retry the whole update+install a few times with backoff
 # rather than letting one flaky window fail the entire multi-minute image
 # build.
-# hashcat: local WPA cracking backend for the pwncrack plugin
-# (crates/lua/pwncrack.lua). Previously never installed, so pwncrack
-# self-disabled on every real boot ("hashcat not found in PATH, local
-# cracking disabled") and /api/cracked could only ever return []. CPU-only
-# package (no GPU/OpenCL runtime pulled in) -- fine on a Pi Zero 2W's
-# Cortex-A53, just slow, which is exactly why pwncrack already bounds
-# every run with a 60s timeout.
 for attempt in 1 2 3 4 5; do
-    if apt-get update && apt-get install -y --no-install-recommends curl ca-certificates hcxtools iw bluez-tools hashcat; then
+    if apt-get update && apt-get install -y --no-install-recommends curl ca-certificates hcxtools iw bluez-tools; then
         break
     fi
     if [ \"\$attempt\" = 5 ]; then
@@ -844,7 +833,7 @@ chmod 644 /etc/systemd/system/pwnghost-rs.service \
           /etc/systemd/system/bt-pan@.service \
           /etc/systemd/system/healthbeat.service \
           /etc/systemd/system/healthbeat.timer \
-          /etc/systemd/system/pwnghost-plugind.service
+          /etc/systemd/system/bluetooth.service.d/override.conf
 # The four units above were missing from this list while every other overlay
 # unit was covered, so they kept whatever mode the Windows bind mount handed
 # rsync, and a real boot logged all four:
@@ -869,10 +858,6 @@ systemctl enable zram-log.service zram-data.service rsync-zram.timer buffer-clea
 # removed; without this unit running there is no peer source at all and the
 # dashboard peer count can only ever be zero.
 systemctl enable pwngrid-peer.service 2>/dev/null || true
-# Plugin sidecar (community-style Python plugins). See plan 004
-# (docs/superpowers/specs/004-plugin-sidecar/) for the Rust-side integration
-# this pairs with.
-systemctl enable pwnghost-plugind.service 2>/dev/null || true
 # Diagnostic-only (see the PWNGHOST_LAB_DIAGNOSTICS gate in build.sh and the
 # doc comment in healthbeat.sh): frequent boot-partition health breadcrumb for
 # the active reboot-loop investigation.

@@ -127,7 +127,7 @@ enabled = true
 enabled = true
 
 [plugins.auto_update]
-enabled = true
+enabled = false
 
 [plugins.grid]
 enabled = true

@@ -127,16 +127,13 @@ rsync = true
 epoch_duration = 15
 
 [plugins.auto_update]
-enabled = true
+enabled = false
 
 [plugins.ohcapi]
 enabled = true
 
 [plugins.auto_backup]
 enabled = true
-
-[plugins.pwncrack]
-enabled = false
 
 [plugins.pwnstore_ui]
 enabled = true
