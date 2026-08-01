@@ -3,6 +3,7 @@
 pub mod api;
 pub mod proxy;
 pub mod server;
+pub mod terminal;
 pub mod ws;
 
 pub use api::AppState;

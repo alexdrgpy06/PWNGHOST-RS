@@ -91,6 +91,7 @@ pub fn create_router(state: Arc<RwLock<AppState>>) -> Router {
 
     let open = Router::new()
         .route("/ws", get(websocket_handler))
+        .route("/ws/terminal", get(terminal_ws_handler))
         .nest_service("/static", ServeDir::new(static_dir()));
 
     protected
@@ -198,6 +199,12 @@ async fn websocket_handler(
         state.ws_manager.clone()
     };
     manager.handle_upgrade(ws)
+}
+
+/// Terminal WebSocket upgrade handler -- bridges to a real PTY running
+/// `bash`. See `crate::terminal` for the full session lifecycle.
+async fn terminal_ws_handler(ws: WebSocketUpgrade) -> impl axum::response::IntoResponse {
+    crate::terminal::terminal_handler(ws).await
 }
 
 /// Index page handler
