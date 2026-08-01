@@ -16,6 +16,26 @@ found by live audit. It does **not** cover porting any specific
 community plugin by name — the sidecar is built as infrastructure for future
 use, not populated with speculative ports this round.
 
+> **Implementation note (added after this spec was turned into plans):**
+> the five implementation plans (`docs/superpowers/specs/003-plugin-fixes-
+> hardening/` through `007-webui-blueducky/`) are the current source of
+> truth for what actually gets built and in what shape — they were written
+> after reading the real code this spec's author had not yet opened when
+> writing it below, and found two of this spec's "gaps" don't exist:
+> - **The Mesh view described below is a no-op.** The existing Dashboard's
+>   peers table already has exactly the columns proposed for it (Name, MAC,
+>   Ch, Mood, Lvl, Signal, HS, Seen). There is nothing to split out.
+> - **The config schema editor described below is a no-op.** The existing
+>   Config tab already generates a fully typed, nested, server-validated
+>   form from the live config JSON — not a raw TOML textarea, which is what
+>   this spec assumed.
+>
+> Both were dropped from the implementation plans rather than built
+> redundantly. One real gap the plans do **not** cover was found instead:
+> SDIO/BT link state and per-unit systemd service status (`pwnghost-rs`/
+> `bettercap`/`pwngrid-peer`) have no dedicated display anywhere in the
+> existing UI — worth a small follow-up plan, not addressed here.
+
 ## Motivation (findings from live device audit, 2026-08-01)
 
 All verified via SSH against the running device (`pi@10.0.0.2`) and source
