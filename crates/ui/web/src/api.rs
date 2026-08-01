@@ -511,6 +511,12 @@ pub struct AppState {
     pub xp: u32,
     pub peers: Vec<pwncore::Peer>,
     pub handshakes_list: Vec<pwncore::Handshake>,
+    /// Per-plugin last error, copied from `agent::PluginManager::last_error()`
+    /// each epoch by the main loop -- ui-web has no direct reference to
+    /// PluginManager (it doesn't depend on the agent crate at all), so this
+    /// follows the same "main loop copies a snapshot into shared state"
+    /// pattern already used for `peers`/`handshakes_list`.
+    pub plugin_errors: std::collections::HashMap<String, String>,
     pub config: config::PwnConfig,
     pub cpu_temp: Option<f32>,
     pub ram_used: u64,
@@ -557,6 +563,7 @@ impl Default for AppState {
             xp: 0,
             peers: Vec::new(),
             handshakes_list: Vec::new(),
+            plugin_errors: std::collections::HashMap::new(),
             config: config::PwnConfig::default(),
             cpu_temp: None,
             ram_used: 0,

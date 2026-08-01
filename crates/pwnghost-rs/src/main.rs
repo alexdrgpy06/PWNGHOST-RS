@@ -1525,6 +1525,18 @@ async fn main() -> anyhow::Result<()> {
                     }),
                 );
 
+                if let Some(ref state_arc) = web_state {
+                    let errors: std::collections::HashMap<String, String> = agent
+                        .plugins
+                        .list_plugins()
+                        .into_iter()
+                        .filter_map(|name| {
+                            agent.plugins.last_error(&name).map(|e| (name, e))
+                        })
+                        .collect();
+                    state_arc.write().await.plugin_errors = errors;
+                }
+
                 // Auto-tune closed loop: any plugin that set
                 // tune_hop_recon_time/tune_min_recon_time/tune_max_recon_time
                 // during on_epoch gets its suggestion applied now, clamped
