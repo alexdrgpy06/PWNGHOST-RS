@@ -192,8 +192,9 @@ string-parsing function independent of any Bluetooth hardware.
 
 ## WebUI
 
-One page, four views, plus a terminal and a live log tail, served from the
-existing Rust web server. No new auth (see Non-goals).
+One page, seven views (Live, Loot, Stats, Mesh, BlueDucky, Plugins, Health),
+plus a terminal and a live log tail, served from the existing Rust web
+server. No new auth (see Non-goals).
 
 ### Live
 Current channel, AP list with signal/client counts, current attack target,
@@ -209,6 +210,48 @@ not that fix).
   the UI never showed.
 - wpa-sec results: `/api/wpa-sec/cracked`, already correctly implemented.
 - Download links for `.pcapng`/`.22000`.
+- **Export** (new): a `/api/loot/export` endpoint that zips the handshakes
+  directory, `pwncrack`'s JSON results, and the wpa-sec potfile into one
+  download, plus a CSV variant of just the handshake table. No new data —
+  every source file already exists; this only adds packaging.
+
+### Stats (new view)
+Handshakes-over-time, level/xp progression, and epoch history as charts,
+replacing "check the live snapshot repeatedly" with an actual trend view.
+Backed entirely by `EpochTracker::history` (`crates/agent/src/epoch.rs:121`),
+which already retains up to 1000 `EpochState` entries — `aps_found`,
+`handshakes_this_epoch`, `total_handshakes`, `deauths_sent`,
+`assoc_attempts`, `mood`, `timestamp` are all already there; this is a new
+`/api/stats/history` endpoint serializing that existing structure, not new
+state. **Known limitation, accepted for v1:** the history is in-memory only
+and resets on restart — persisting it across restarts is real additional
+work (needs a place in `RecoveryState`, `crates/agent/src/recovery.rs`) and
+is deliberately deferred rather than bundled in here.
+
+### Mesh (new view, split out of Health)
+Per-peer detail — handshakes shared, level, mood, channel, signal, last
+seen — one row per peer from the pwngrid client's existing `Peer` list
+(`crates/pwncore/src/lib.rs:651`, fields already populated by
+`crates/pwnghost-rs/src/pwngrid.rs`). This was a flat count buried in Health;
+now its own view since pwngrid is real. Health's summary line becomes a link
+into this view instead of an inline list.
+
+### BlueDucky (new view)
+Promoted from a bare enable/disable row in Plugins to its own view, directly
+answering "proper feedback of what's happening":
+- **Target picker.** `inject_once` already accepts `forced: Option<&smart::Target>`
+  to bypass scan-and-auto-pick for `--local` (`crates/blueducky/src/lib.rs:173`).
+  New: a `/api/blueducky/scan` endpoint surfaces the same `scan_targets()`
+  candidate list to the browser, and `trigger_blueducky` gains an optional
+  target parameter that threads through to that same `forced` parameter —
+  extending an existing bypass path, not new injection logic.
+- **Attempt history.** Today `BLUEDUCKY_STATE_PATH` holds one JSON snapshot
+  (`cycle_index`, `last_action`, `last_error`, `last_target_mac/name`,
+  `success_count`) — no history. Add a capped ring buffer (same
+  `VecDeque`-with-limit pattern already used for `EpochTracker::history` and
+  the WebSocket activity replay buffer) written by the same process on every
+  attempt, so the view shows a real timeline instead of only the latest
+  result.
 
 ### Plugins
 List of all plugins (Lua + sidecar), enable/disable toggle (existing
@@ -216,14 +259,25 @@ List of all plugins (Lua + sidecar), enable/disable toggle (existing
 `/api/plugins/:name/options`), and — new — a `last_error` field per plugin,
 added to the existing `PluginInfo` struct (`crates/ui/web/src/api.rs:130`)
 and updated whenever any hook invocation fails. This is what turns the
-blueducky/gpio_buttons class of silent failure into something visible in the
-UI instead of only `journalctl`.
+gpio_buttons class of silent failure into something visible in the UI
+instead of only `journalctl`. BlueDucky keeps only its enable/disable +
+options row here; its live control panel lives in the new BlueDucky view
+above.
 
 ### Health
-Temp/RAM/CPU/uptime (data already collected), SDIO/BT link state, mesh peer
-list (already fixed this session via the pwngrid client), systemd service
-status for `pwnghost-rs`/`bettercap`/`pwngrid-peer`, `config.toml` editor
-(existing `/api/config`), reboot (existing `/api/reboot`).
+Temp/RAM/CPU/uptime (data already collected), SDIO/BT link state, a summary
+link into the new Mesh view (peer detail moved there), systemd service
+status for `pwnghost-rs`/`bettercap`/`pwngrid-peer`, reboot (existing
+`/api/reboot`).
+
+**Config editor upgrade:** replaces the raw TOML textarea with a schema-aware
+form — real input types, validated ranges, no way to save a config that
+doesn't parse. Requires exposing `config::schema` (`crates/config/src/
+schema.rs`) as a structure the frontend can render fields from (a generated
+JSON Schema, or a small hand-written field-list endpoint); this is the one
+addition in this round that's genuine new backend surface rather than
+repackaging existing data, and should be scoped as its own implementation
+task rather than folded into a "just add a field" estimate.
 
 ### Terminal
 Real PTY (`portable-pty` crate, new dependency) running `bash`, streamed over
@@ -249,6 +303,17 @@ rationale as Terminal.
   fire-and-forget from the main loop's perspective.
 - Auto-tune: Lua globals read back after `on_epoch`, clamped, applied via
   existing bettercap command path.
+- `/api/loot/export` (new) — zips existing handshake/crack/potfile files on
+  request; no new state.
+- `/api/stats/history` (new) — serializes the existing `EpochTracker::
+  history` VecDeque; in-memory, resets on restart (see Stats view).
+- `/api/blueducky/scan` (new) — surfaces `scan_targets()`'s existing
+  candidate list for the target picker.
+- `/api/blueducky` (extended) — `trigger_blueducky` gains an optional
+  target parameter threaded into the existing `forced` bypass parameter.
+- `/api/config/schema` (new) — structured field list/JSON Schema for the
+  config editor upgrade; the one genuinely new backend surface in this
+  round (see Health).
 
 ## Error handling
 
@@ -271,6 +336,13 @@ rationale as Terminal.
 - Per-plugin `last_error` capture path.
 - blueducky's `bluetoothctl devices` line parser (pure string function,
   extractable and testable independent of any Bluetooth hardware).
+- Stats history serialization (pure function over `EpochTracker::history`,
+  no I/O).
+- Loot export packaging (given a set of fixture files, zip/CSV output is
+  fully deterministic).
+- Config schema field generation (given the schema types, output is
+  deterministic — the risk here is missing/mistyped fields, exactly what a
+  test catches).
 
 **Requires hardware — flash-verify checklist:**
 - Terminal opens a real shell over the browser; commands run; session
@@ -280,8 +352,11 @@ rationale as Terminal.
 - hashcat cracks a known test handshake+wordlist pair within the configured
   timeout, without affecting `pwnghost-rs.service`'s own memory (verify via
   `systemd-cgtop` or `/sys/fs/cgroup` during the run).
-- pwngrid peers populate on a two-device test (already-shipped code, not
-  new to this spec, but worth including in the same verification pass).
+- pwngrid peers populate on a two-device test, and appear correctly in the
+  new Mesh view (peer data already shipped; the view is new).
+- BlueDucky target picker: scanning surfaces real nearby devices, picking
+  one actually targets it (not the auto-picked default), and a failed
+  attempt shows up in the history view with a real error, not silence.
 
 ## Suggested implementation phasing
 
@@ -293,7 +368,15 @@ this is a suggested order, not a commitment.)
    pwncrack + hashcat + scope isolation, auto_update removal.
 2. Sidecar infrastructure: process, socket protocol, hook subset, proxy
    route — with zero plugins installed, just proving the plumbing.
-3. WebUI revamp: four views + Plugins error surface, built against data
-   that already exists (handshakes/peers were already fixed same-day).
+3. WebUI core: Live, Loot (+ export), Plugins error surface, Mesh, Stats —
+   all built against data that already exists (handshakes/peers were
+   already fixed same-day; stats reads the existing epoch history; mesh
+   reads the existing pwngrid client; export just packages existing files).
 4. Terminal + log streaming.
-5. Auto-tune closed-loop hook.
+5. BlueDucky view: target picker + attempt history — extends an existing
+   `forced` bypass and an existing state-file convention, but is real new
+   surface, not repackaging.
+6. Config schema editor: the one item here needing genuinely new backend
+   work (schema introspection endpoint) rather than exposing something
+   that already exists — sequenced last for that reason.
+7. Auto-tune closed-loop hook.
