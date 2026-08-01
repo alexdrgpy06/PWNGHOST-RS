@@ -46,12 +46,16 @@ async def handle_connection(reader, writer, plugins):
                 continue
             try:
                 event = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 log.warning("ignoring malformed event line: %r", line[:200])
+                continue
+            if not isinstance(event, dict):
+                log.warning("ignoring non-object event line: %r", line[:200])
                 continue
             dispatch_event(plugins, event)
     finally:
         writer.close()
+        await writer.wait_closed()
 
 
 async def serve(socket_path, plugins):
@@ -62,13 +66,20 @@ async def serve(socket_path, plugins):
     if parent:
         os.makedirs(parent, exist_ok=True)
 
-    server = await asyncio.start_unix_server(
-        lambda r, w: handle_connection(r, w, plugins), path=socket_path
-    )
     # Owner/group-only: a world-writable event socket would let any local
     # user forge agent events (fake handshakes, fake epochs) to every
-    # loaded plugin.
-    os.chmod(socket_path, 0o660)
+    # loaded plugin. Set the umask *before* the socket file is created so
+    # the restrictive mode applies atomically -- chmod'ing afterward leaves
+    # a TOCTOU window (bind/listen can start accepting connections before
+    # chmod runs) where the socket has whatever the process's default
+    # umask left it with.
+    old_umask = os.umask(0o117)  # 0o666 & ~0o117 == 0o660
+    try:
+        server = await asyncio.start_unix_server(
+            lambda r, w: handle_connection(r, w, plugins), path=socket_path
+        )
+    finally:
+        os.umask(old_umask)
     log.info("listening on %s", socket_path)
     async with server:
         await server.serve_forever()
