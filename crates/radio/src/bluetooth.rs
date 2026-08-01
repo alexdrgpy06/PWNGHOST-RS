@@ -121,6 +121,45 @@ async fn request_dhcp(iface: &str) -> Result<()> {
     Ok(())
 }
 
+/// Parse one line of `bluetoothctl scan on` output into a device, if it's a
+/// device-notification line. Real output prefixes these with a change tag
+/// (`[NEW] Device AA:BB:CC:DD:EE:FF Name`, `[CHG] Device ...`), not the bare
+/// `Device MAC Name` the previous version of this parser assumed -- that
+/// mismatch shifted every field by one, so `parts[1]` (assumed to be the MAC)
+/// was actually the literal word "Device", and the real MAC ended up folded
+/// into the name. Confirmed on hardware: blueducky's state file showed
+/// `"last_target_mac":"Device"` with real MAC-shaped text sitting in
+/// `last_target_name` instead.
+///
+/// Anchoring on the "Device" token itself (wherever it falls) rather than a
+/// fixed field position makes this robust to whatever prefix bluetoothctl
+/// puts in front of it, including no prefix at all.
+fn parse_bluetoothctl_scan_line(line: &str) -> Option<BluetoothDevice> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let device_idx = parts.iter().position(|&p| p == "Device")?;
+    let mac = *parts.get(device_idx + 1)?;
+    if !is_mac_like(mac) {
+        return None;
+    }
+    let name = match parts.get(device_idx + 2..) {
+        Some(rest) if !rest.is_empty() => rest.join(" "),
+        _ => mac.to_string(),
+    };
+    Some(BluetoothDevice {
+        mac: mac.to_string(),
+        name,
+        rssi: None,
+    })
+}
+
+fn is_mac_like(s: &str) -> bool {
+    let octets: Vec<&str> = s.split(':').collect();
+    octets.len() == 6
+        && octets
+            .iter()
+            .all(|o| o.len() == 2 && o.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// Scan for Bluetooth devices
 pub async fn scan_devices(duration_secs: u64) -> Result<Vec<BluetoothDevice>> {
     info!("Scanning for Bluetooth devices for {}s", duration_secs);
@@ -132,19 +171,18 @@ pub async fn scan_devices(duration_secs: u64) -> Result<Vec<BluetoothDevice>> {
         .context("Failed to start scan")?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut devices = Vec::new();
-
+    // Dedupe by MAC, keeping the LAST parsed entry: a device typically first
+    // appears as `[NEW] Device <mac> <real name>` and later gets `[CHG]`
+    // lines that may carry only RSSI text as the trailing fields. Simple
+    // last-write-wins is an accepted simplification here -- worst case a
+    // target's displayed name temporarily shows RSSI text instead of its
+    // real name, which is cosmetic, not a scanning/targeting correctness
+    // issue (the MAC, which injection actually uses, is never affected).
+    let mut by_mac: std::collections::HashMap<String, BluetoothDevice> =
+        std::collections::HashMap::new();
     for line in stdout.lines() {
-        if line.contains("Device ") {
-            // Parse: "Device AA:BB:CC:DD:EE:FF DeviceName"
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 {
-                devices.push(BluetoothDevice {
-                    mac: parts[1].to_string(),
-                    name: parts[2..].join(" "),
-                    rssi: None,
-                });
-            }
+        if let Some(device) = parse_bluetoothctl_scan_line(line) {
+            by_mac.insert(device.mac.clone(), device);
         }
     }
 
@@ -154,7 +192,7 @@ pub async fn scan_devices(duration_secs: u64) -> Result<Vec<BluetoothDevice>> {
         .status()
         .await;
 
-    Ok(devices)
+    Ok(by_mac.into_values().collect())
 }
 
 /// Bluetooth device info
@@ -167,9 +205,46 @@ pub struct BluetoothDevice {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     #[test]
-    fn test_bluetooth_module() {
-        // Module structure test
+    fn parses_new_device_line_with_change_tag_prefix() {
+        let d = parse_bluetoothctl_scan_line("[NEW] Device AA:BB:CC:DD:EE:FF Pixel 7")
+            .expect("should parse");
+        assert_eq!(d.mac, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(d.name, "Pixel 7");
+    }
+
+    #[test]
+    fn parses_bare_device_line_with_no_prefix() {
+        // Some bluetoothctl builds do emit bare lines -- must still work.
+        let d = parse_bluetoothctl_scan_line("Device AA:BB:CC:DD:EE:FF Pixel 7")
+            .expect("should parse");
+        assert_eq!(d.mac, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(d.name, "Pixel 7");
+    }
+
+    #[test]
+    fn parses_device_line_with_no_name() {
+        let d = parse_bluetoothctl_scan_line("[NEW] Device AA:BB:CC:DD:EE:FF")
+            .expect("should parse");
+        assert_eq!(d.mac, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(d.name, "AA:BB:CC:DD:EE:FF");
+    }
+
+    #[test]
+    fn rejects_non_device_lines() {
+        assert!(parse_bluetoothctl_scan_line("[bluetooth]# scan on").is_none());
+        assert!(parse_bluetoothctl_scan_line("Discovery started").is_none());
+        assert!(parse_bluetoothctl_scan_line("").is_none());
+    }
+
+    #[test]
+    fn rejects_the_literal_bug_this_fixes() {
+        // The exact failure mode observed on hardware: if a naive parser took
+        // parts[1] after "Device" appeared anywhere, a [CHG] RSSI line could
+        // be misread. This confirms a real 17-char MAC is required at the
+        // position right after the "Device" token, not just "something".
+        assert!(parse_bluetoothctl_scan_line("[CHG] Device not-a-mac RSSI: -60").is_none());
     }
 }
