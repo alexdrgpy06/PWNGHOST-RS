@@ -3,16 +3,29 @@
 # device's internet over it. Usage: bt-pan-connect <MAC_ADDRESS>
 #
 # Why this is more than "bluetoothctl connect": a plain `connect` only brings
-# up whatever default profile the phone last used (often A2DP/HFP, or nothing),
-# which does NOT create the bnep0 network interface that actually carries
-# internet. To consume a phone's tether the Pi must connect the phone's **NAP**
-# (Network Access Point) profile specifically -- BlueZ exposes that as
-# org.bluez.Network1.Connect("nap"), which is what creates bnep0. We do that
-# explicitly (with a bluetoothctl connect as a fallback), then bring the
-# interface up, get an address, and install a default route + DNS so traffic
-# actually flows over the tether.
+# up whatever default profile the phone last used (often nothing PAN-related
+# at all -- HFP/A2DP, or just the base ACL link), which does NOT create the
+# bnep0 network interface that actually carries internet. Seeing "Connected"
+# on the phone's Bluetooth screen only means an ACL link exists; it does NOT
+# mean a PAN session was ever negotiated. To consume a phone's tether the Pi
+# must explicitly connect the phone's **NAP** (Network Access Point) profile
+# -- BlueZ exposes that as org.bluez.Network1.Connect("nap"), which is what
+# actually creates bnep0.
+#
+# Sequencing matters here and previously did not: BlueZ only exposes the
+# org.bluez.Network1 D-Bus interface on a device once it has SDP-browsed that
+# device's service records. Pairing an ALREADY-paired phone is a fast no-op
+# that does NOT necessarily redo an SDP browse or leave an ACL link connected
+# -- so calling the NAP connect immediately after `pair`/`trust` could hit a
+# device object that doesn't have Network1 yet, and a previous revision of
+# this script silently fell back to a bare `bluetoothctl connect` in that case
+# and STOPPED, never retrying the NAP connect once SDP data existed. That is
+# exactly "shows connected, no internet". Fixed: always run a real `connect`
+# first (forces the SDP browse / ACL link), then retry the NAP D-Bus connect
+# a few times with short backoff, since Network1 can take a moment to appear
+# after `connect` returns.
 
-set -euo pipefail
+set -uo pipefail
 
 MAC="${1:-}"
 if [[ -z "$MAC" ]]; then
@@ -27,8 +40,9 @@ DEV_PATH="/org/bluez/hci0/dev_${MAC//:/_}"
 
 echo "Connecting to Bluetooth PAN device: $MAC"
 
-# Ensure the controller is powered and paired/trusted. NoInputNoOutput agent so
-# pairing can complete without an interactive prompt on the headless Pi.
+# Ensure the controller is powered, and pair/trust (idempotent -- pairing an
+# already-paired device just logs "AlreadyExists" and continues, per the `||
+# true` here and below; that is expected, not a failure).
 bluetoothctl <<EOF || true
 power on
 agent NoInputNoOutput
@@ -37,18 +51,40 @@ pair $MAC
 trust $MAC
 EOF
 
-# Primary: connect the NAP profile via BlueZ D-Bus -- this is what actually
-# creates bnep0 for a phone-provided tether.
-nap_connect() {
-    dbus-send --system --dest=org.bluez --type=method_call --print-reply \
-        "$DEV_PATH" org.bluez.Network1.Connect string:nap >/dev/null 2>&1
-}
-
-if ! nap_connect; then
-    echo "NAP D-Bus connect failed, falling back to bluetoothctl connect"
-    bluetoothctl <<EOF || true
+# Always do a real connect first. This is what actually brings the ACL link up
+# and (as a side effect) forces BlueZ to SDP-browse the device's service
+# records if it hasn't already -- a prerequisite for org.bluez.Network1 to
+# exist on this device's D-Bus object at all.
+bluetoothctl <<EOF || true
 connect $MAC
 EOF
+
+# NAP profile connect via BlueZ D-Bus -- this is what creates bnep0. Retried:
+# Network1 may not be registered on the device object instantly after
+# `connect` returns (SDP browse completes asynchronously), so a single
+# immediate attempt is not reliable.
+nap_connect() {
+    dbus-send --system --dest=org.bluez --type=method_call --print-reply \
+        "$DEV_PATH" org.bluez.Network1.Connect string:nap 2>&1
+}
+
+NAP_OK=0
+for attempt in 1 2 3 4 5; do
+    if OUT="$(nap_connect)"; then
+        NAP_OK=1
+        break
+    fi
+    echo "NAP connect attempt $attempt failed: $OUT"
+    sleep 2
+done
+
+if [[ "$NAP_OK" -ne 1 ]]; then
+    echo "ERROR: could not establish NAP session with $MAC after 5 attempts."
+    echo "This usually means the phone's Bluetooth tethering / Personal Hotspot"
+    echo "toggle is OFF (pairing alone does not enable it) -- check that on the"
+    echo "phone, not just that it shows 'Connected'."
+    bluetoothctl info "$MAC" 2>&1 || true
+    exit 1
 fi
 
 # Wait for the bnep interface to appear.
@@ -63,7 +99,7 @@ for _ in {1..10}; do
 done
 
 if [[ -z "$BNEP" ]]; then
-    echo "ERROR: No bnep interface found after connection"
+    echo "ERROR: NAP connect reported success but no bnep interface appeared"
     exit 1
 fi
 
@@ -85,6 +121,9 @@ if [[ -n "${GW:-}" ]]; then
         ip route add default via "$PHONE_GW" dev "$BNEP" metric 50 2>/dev/null || true
         echo "Installed default route via $PHONE_GW dev $BNEP (metric 50)"
     fi
+else
+    echo "WARNING: $BNEP has no DHCP-assigned address -- dhcpcd may still be"
+    echo "negotiating, or the phone's tether toggle is off despite NAP connecting."
 fi
 if ! grep -q nameserver /etc/resolv.conf 2>/dev/null; then
     echo "nameserver 1.1.1.1" >>/etc/resolv.conf || true

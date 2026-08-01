@@ -531,19 +531,22 @@ if ! grep -q 'PWNGHOST DIAGNOSTIC OPTIONS' "$BOOT_MNT/config.txt"; then
 EOF
 fi
 
-# Replace the base image g_ether (RNDIS) gadget with our libcomposite NCM + ACM
-# gadget (overlay/usr/local/bin/pwnghost-usb-gadget.sh). RNDIS does not work on
-# Windows 11 -- it enumerates as an unknown device / a stray COM port, never
-# usb0 (confirmed on the user Win11 machine). CDC-NCM binds Windows 11 inbox
-# usbncm.sys automatically (also confirmed working on that same machine), so
-# usb0 comes up as a real network adapter. Drop g_ether from modules-load (keep
-# dwc2) so it does not grab the single USB Device Controller before the
-# composite gadget can bind it; usb0 static IP + dnsmasq (below and in the
-# overlay) then give http://10.0.0.2:8080 / ssh pi@10.0.0.2 on plug-in.
-if [ "$KEEP_PWNAGOTCHI" != "1" ]; then
-log "Switching USB gadget from g_ether (RNDIS) to libcomposite NCM+ACM (Windows 11)"
-sed -i 's/,g_ether//g; s/g_ether,//g; s/g_ether//g' "$BOOT_MNT/cmdline.txt"
-fi
+# USB gadget: keep the base image's own `modules-load=dwc2,g_ether` exactly as
+# jayofelony ships it (confirmed directly by mounting the real base image --
+# cmdline.txt carries plain `modules-load=dwc2,g_ether`, no idVendor/idProduct
+# override, no extra systemd gadget unit at all).
+#
+# A previous revision of this project replaced g_ether with a hand-rolled
+# libcomposite NCM+ACM gadget, on the theory that Windows 11 doesn't have an
+# inbox RNDIS driver. In practice, on the actual test machine, BOTH that NCM
+# gadget AND a from-scratch RNDIS attempt enumerated as "unknown device" --
+# meaning the gadget descriptors were not the (or not the only) problem, and
+# diverging from jayofelony's own long-field-tested, proven-working g_ether
+# setup bought nothing. `g_ether` is a COMPOSITE gadget (RNDIS + CDC-ECM in one
+# device): Windows' inbox rndismp6.sys binds the RNDIS function, Linux/macOS
+# use CDC-ECM natively -- no per-OS configuration needed, which is exactly why
+# it is what the wider pwnagotchi community actually runs. Leaving cmdline.txt
+# untouched here (no sed strip) is the fix.
 
 # Modest overclock + matching over_voltage, user-requested. Per-board values
 # since Zero W (BCM2835, single-core ARM1176JZF-S) and Zero 2W (BCM2710A1,
@@ -738,9 +741,7 @@ chmod 644 /etc/systemd/system/pwnghost-rs.service \
           /etc/systemd/system/buffer-cleaner.service \
           /etc/systemd/system/buffer-cleaner.timer \
           /etc/systemd/system/bootlog.service \
-          /etc/systemd/system/safe-shutdown.service \
-          /etc/systemd/system/pwnghost-usb-gadget.service
-chmod 644 /etc/modprobe.d/g_ether.conf 2>/dev/null || true
+          /etc/systemd/system/safe-shutdown.service
 # wifi-country.service (ported from the from-scratch pi-gen build overlay
 # -- see pi-gen/stage5/01-runtime-overlay -- never carried over here
 # originally, see README.md "Not carried over in this first pass" note)
@@ -767,12 +768,6 @@ systemctl enable zram-log.service zram-data.service rsync-zram.timer buffer-clea
 # bt_tether.lua (crates/lua) is what actually starts/stops it once a
 # phone is configured.
 systemctl enable bt-agent.service 2>/dev/null || true
-# Windows-11 USB gadget: the NCM+ACM composite (replacing g_ether, removed from
-# cmdline above) + its serial-console login. serial-getty@ttyGS0 is a bonus
-# fallback shell over the ACM COM port; the NCM network adapter is the primary
-# path (web UI / SSH).
-systemctl enable pwnghost-usb-gadget.service 2>/dev/null || true
-systemctl enable serial-getty@ttyGS0.service 2>/dev/null || true
 # usb0 DHCP-for-host so the web UI + SSH work on plug-in like the jayofelony
 # image (dnsmasq leases 10.0.0.1 to the host; device is static 10.0.0.2).
 # Best-effort: if dnsmasq is absent the enable is a no-op and the user can set a
