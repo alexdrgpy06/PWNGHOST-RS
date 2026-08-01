@@ -11,8 +11,8 @@ broken, and there's no path for community (Python) pwnagotchi plugins to run
 at all.
 
 This spec covers a hybrid architecture (Rust core + a Python plugin sidecar as
-infrastructure), a full web UI revamp, fixes to specific broken plugins found
-by live audit, and one new plugin. It does **not** cover porting any specific
+infrastructure), a full web UI revamp, and fixes to specific broken plugins
+found by live audit. It does **not** cover porting any specific
 community plugin by name — the sidecar is built as infrastructure for future
 use, not populated with speculative ports this round.
 
@@ -190,13 +190,6 @@ takes the literal token `Device` as the MAC. Fix: skip the leading `Device`
 token, parse field 2 as the MAC, remainder as name. Unit-testable as a pure
 string-parsing function independent of any Bluetooth hardware.
 
-### New: `notify`
-
-Webhook/ntfy/Telegram notification on real events (handshake captured,
-password cracked, level up), config-selected transport. Implemented in Lua
-using the exact same `io.popen("curl ...")` pattern already proven in
-`wpa_sec.lua` — no new native hooks, no sidecar dependency, ~40 lines.
-
 ## WebUI
 
 One page, four views, plus a terminal and a live log tail, served from the
@@ -287,7 +280,6 @@ rationale as Terminal.
 - hashcat cracks a known test handshake+wordlist pair within the configured
   timeout, without affecting `pwnghost-rs.service`'s own memory (verify via
   `systemd-cgtop` or `/sys/fs/cgroup` during the run).
-- `notify` plugin fires a real webhook on a test handshake.
 - pwngrid peers populate on a two-device test (already-shipped code, not
   new to this spec, but worth including in the same verification pass).
 
@@ -304,4 +296,4 @@ this is a suggested order, not a commitment.)
 3. WebUI revamp: four views + Plugins error surface, built against data
    that already exists (handshakes/peers were already fixed same-day).
 4. Terminal + log streaming.
-5. Auto-tune closed-loop hook + `notify` plugin.
+5. Auto-tune closed-loop hook.
