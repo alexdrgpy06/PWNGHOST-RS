@@ -1,6 +1,7 @@
 //! Web UI for PWNGHOST-RS
 
 pub mod api;
+pub mod proxy;
 pub mod server;
 pub mod ws;
 

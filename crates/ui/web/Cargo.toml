@@ -16,6 +16,7 @@ tracing = { workspace = true }
 futures = "0.3"
 pwncore = { path = "../../pwncore" }
 config = { path = "../../config" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
