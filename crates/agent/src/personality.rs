@@ -143,6 +143,37 @@ impl Personality {
         &mut self.config
     }
 
+    /// Apply a plugin-suggested adjustment to hop/recon dwell timing, clamping
+    /// every value into `[min_recon_time, max_recon_time]` first.
+    ///
+    /// This reuses those two existing bounds as a sane-dwell-time envelope --
+    /// not because they were already related to `hop_recon_time` in the schema
+    /// (they weren't: min/max_recon_time bound total recon duration,
+    /// hop_recon_time governs per-channel dwell) but deliberately, to avoid
+    /// adding new config keys just for this. A misbehaving plugin cannot push
+    /// the agent into a pathological near-zero or unbounded dwell time this way.
+    /// `None` for any field leaves that value unchanged.
+    pub fn apply_tuning(
+        &mut self,
+        hop_recon_time: Option<u64>,
+        min_recon_time: Option<u64>,
+        max_recon_time: Option<u64>,
+    ) {
+        let lo = self.config.min_recon_time;
+        let hi = self.config.max_recon_time;
+        let clamp = |v: u64| v.clamp(lo.min(hi), lo.max(hi));
+
+        if let Some(v) = hop_recon_time {
+            self.config.hop_recon_time = clamp(v);
+        }
+        if let Some(v) = min_recon_time {
+            self.config.min_recon_time = clamp(v);
+        }
+        if let Some(v) = max_recon_time {
+            self.config.max_recon_time = clamp(v);
+        }
+    }
+
     /// Restore previously persisted progress (xp/level/handshake+pmkid
     /// counts/per-AP bond encounters) onto a freshly constructed
     /// `Personality`, so a device's progression survives a reboot instead
@@ -437,6 +468,34 @@ mod tests {
         let time = p.calc_recon_time(&epoch);
         assert!(time >= 5);
         assert!(time <= 30);
+    }
+
+    #[test]
+    fn apply_tuning_clamps_into_min_max_recon_time() {
+        let mut p = Personality::default();
+        p.config_mut().min_recon_time = 5;
+        p.config_mut().max_recon_time = 30;
+
+        p.apply_tuning(Some(1), None, None); // way below min
+        assert_eq!(p.config().hop_recon_time, 5);
+
+        p.apply_tuning(Some(999), None, None); // way above max
+        assert_eq!(p.config().hop_recon_time, 30);
+
+        p.apply_tuning(Some(15), None, None); // within range, applied as-is
+        assert_eq!(p.config().hop_recon_time, 15);
+    }
+
+    #[test]
+    fn apply_tuning_leaves_unset_fields_unchanged() {
+        let mut p = Personality::default();
+        let before = p.config().min_recon_time;
+        p.apply_tuning(Some(10), None, None);
+        assert_eq!(
+            p.config().min_recon_time,
+            before,
+            "min_recon_time was not tuned, must not change"
+        );
     }
 
     #[test]

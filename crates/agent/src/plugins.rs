@@ -551,12 +551,63 @@ impl PluginManager {
     pub fn list_plugins(&self) -> Vec<String> {
         self.plugins.keys().cloned().collect()
     }
+
+    /// Read every loaded plugin's current tuning suggestion (see
+    /// [`read_tune_request`]), most-recently-inserted plugin last so a
+    /// later plugin's suggestion for the same field wins if two disagree
+    /// -- matches this codebase's existing "last write wins" convention
+    /// used for the bettercap scan dedupe in `radio::bluetooth::scan_devices`.
+    pub fn tune_requests(&self) -> Vec<(String, TuneRequest)> {
+        self.plugins
+            .iter()
+            .filter_map(|(name, plugin)| read_tune_request(plugin).map(|r| (name.clone(), r)))
+            .collect()
+    }
 }
 
 impl Default for PluginManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A tuning suggestion read back from a plugin's `on_epoch` globals.
+/// `None` fields mean the plugin didn't request a change for that value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TuneRequest {
+    pub hop_recon_time: Option<u64>,
+    pub min_recon_time: Option<u64>,
+    pub max_recon_time: Option<u64>,
+}
+
+/// Read the optional `tune_hop_recon_time`/`tune_min_recon_time`/
+/// `tune_max_recon_time` globals a plugin's `on_epoch` may have set.
+/// Returns `None` if none of the three were set. Does not clear the
+/// globals -- a plugin that wants a one-shot adjustment should set them
+/// back to `nil` itself; one that wants a standing adjustment can simply
+/// leave them set every epoch.
+fn read_tune_request(plugin: &LuaPlugin) -> Option<TuneRequest> {
+    let globals = plugin.lua.globals();
+    let hop = globals
+        .get::<Option<u64>>("tune_hop_recon_time")
+        .ok()
+        .flatten();
+    let min = globals
+        .get::<Option<u64>>("tune_min_recon_time")
+        .ok()
+        .flatten();
+    let max = globals
+        .get::<Option<u64>>("tune_max_recon_time")
+        .ok()
+        .flatten();
+    if hop.is_none() && min.is_none() && max.is_none() {
+        return None;
+    }
+    Some(TuneRequest {
+        hop_recon_time: hop,
+        min_recon_time: min,
+        max_recon_time: max,
+    })
 }
 
 #[cfg(test)]
@@ -568,5 +619,28 @@ mod tests {
         let config = config::PwnConfig::default();
         let mgr = PluginManager::load(&config).await.unwrap();
         assert!(!mgr.list_plugins().is_empty());
+    }
+
+    #[test]
+    fn read_tune_request_returns_none_when_plugin_sets_nothing() {
+        let mgr = PluginManager::new();
+        // (constructed empty; a real test loads a trivial Lua plugin string)
+        let lua = LuaPlugin::new("t", "function on_epoch() end").unwrap();
+        let request = read_tune_request(&lua);
+        assert!(request.is_none());
+    }
+
+    #[test]
+    fn read_tune_request_reads_globals_set_by_the_plugin() {
+        let lua = LuaPlugin::new(
+            "t",
+            "function on_epoch() tune_hop_recon_time = 7 tune_min_recon_time = 3 end",
+        )
+        .unwrap();
+        lua.execute("on_epoch").unwrap();
+        let request = read_tune_request(&lua).expect("should have a request");
+        assert_eq!(request.hop_recon_time, Some(7));
+        assert_eq!(request.min_recon_time, Some(3));
+        assert_eq!(request.max_recon_time, None);
     }
 }

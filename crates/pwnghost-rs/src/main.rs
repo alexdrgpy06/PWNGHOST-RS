@@ -1499,6 +1499,24 @@ async fn main() -> anyhow::Result<()> {
                     warn!("Plugin on_epoch hook failed: {}", e);
                 }
 
+                // Auto-tune closed loop: any plugin that set
+                // tune_hop_recon_time/tune_min_recon_time/tune_max_recon_time
+                // during on_epoch gets its suggestion applied now, clamped
+                // by Personality::apply_tuning. Multiple plugins requesting
+                // conflicting values: last one wins (see
+                // PluginManager::tune_requests's doc comment).
+                for (plugin_name, request) in agent.plugins.tune_requests() {
+                    debug!(
+                        "applying tune request from plugin '{}': {:?}",
+                        plugin_name, request
+                    );
+                    agent.personality.apply_tuning(
+                        request.hop_recon_time,
+                        request.min_recon_time,
+                        request.max_recon_time,
+                    );
+                }
+
                 // Real stats, shared by both the web dashboard below and
                 // (recomputed fresh every second) the display-refresh
                 // tick further down.
