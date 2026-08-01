@@ -611,6 +611,15 @@ pub struct AppState {
     /// Path `wpa_sec.lua` downloads the remote cracked potfile to (see
     /// `get_wpa_sec_cracked`). Defaults to the real path that plugin uses.
     pub wpa_sec_potfile: std::path::PathBuf,
+    /// Scratch directory `get_loot_export_zip` builds its temp archive in
+    /// before streaming it to the client. Deliberately NOT the OS default
+    /// temp dir (whether `/tmp` is tmpfs on this image is unconfirmed) and
+    /// NOT under `/var/tmp/pwnghost` (a 10M zram/RAM-backed mount, see
+    /// `zram-data.service`) -- both would defeat the whole point of
+    /// streaming from disk instead of RAM. This sits next to
+    /// `handshakes_dir` (`/etc/pwnghost/handshakes`), confirmed real
+    /// SD-card-backed storage.
+    pub loot_export_tmp_dir: std::path::PathBuf,
     /// Channel sender for dispatching webhook requests to the agent's main
     /// loop. Set by `pwnghost-rs` main.rs to bridge the web server and the
     /// Lua plugin manager without a direct crate dependency (avoids a
@@ -646,6 +655,7 @@ impl Default for AppState {
             frame_png: Vec::new(),
             cracked_dir: std::path::PathBuf::from("/var/tmp/pwnghost/pwncrack"),
             wpa_sec_potfile: std::path::PathBuf::from("/var/tmp/pwnghost/wpa-sec/potfile"),
+            loot_export_tmp_dir: std::path::PathBuf::from("/etc/pwnghost/export-tmp"),
             webhook_tx: None,
         }
     }
@@ -772,17 +782,23 @@ pub async fn get_loot_export_csv(
 }
 
 /// Zip of every handshake file (.pcapng + .22000 where present), the
-/// pwncrack JSON results directory, and the wpa-sec potfile. Every source
-/// here already exists on disk (state.handshakes_list's paths, cracked_dir,
-/// wpa_sec_potfile) -- this only packages, it creates no new data. `zip`'s
-/// writer is synchronous, so the actual archive building runs in
-/// spawn_blocking rather than tying up the async runtime.
+/// cracked-JSON results directory, and the wpa-sec potfile. `handshakes_list`
+/// is seeded from every capture on disk (not just this session's), so on a
+/// device that's been running for weeks this can be a large amount of data --
+/// built to a temp file on `loot_export_tmp_dir` (real SD-card storage, not
+/// RAM) and streamed back to the client rather than assembled in an
+/// in-memory buffer, which previously meant (largest file) + (full compressed
+/// archive) + (response body copy) all resident at once inside a systemd
+/// unit capped at MemoryMax=200M. `zip`'s writer is synchronous, so building
+/// it still runs in spawn_blocking rather than tying up the async runtime;
+/// only the peak in-memory size changes (bounded by one source file at a
+/// time now, not the whole loot directory).
 pub async fn get_loot_export_zip(
     State(state): State<Arc<RwLock<AppState>>>,
-) -> impl axum::response::IntoResponse {
+) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    let (handshake_paths, cracked_dir, potfile) = {
+    let (handshake_paths, cracked_dir, potfile, tmp_dir) = {
         let s = state.read().await;
         let paths: Vec<(String, String)> = s
             .handshakes_list
@@ -794,73 +810,135 @@ pub async fn get_loot_export_zip(
                 ]
             })
             .collect();
-        (paths, s.cracked_dir.clone(), s.wpa_sec_potfile.clone())
+        (
+            paths,
+            s.cracked_dir.clone(),
+            s.wpa_sec_potfile.clone(),
+            s.loot_export_tmp_dir.clone(),
+        )
     };
 
-    let zip_bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        let mut zip = zip::ZipWriter::new(&mut buf);
-        // `SimpleFileOptions` (= `FileOptions<'static, ()>`) is the zip 2.x
-        // way to spell this -- the bare `FileOptions<()>` from older docs no
-        // longer compiles now that `FileOptions` also carries a lifetime
-        // parameter.
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+    let build_result =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<tempfile::TempPath> {
+            std::fs::create_dir_all(&tmp_dir)?;
+            let tmp = tempfile::Builder::new()
+                .prefix("loot-export-")
+                .suffix(".zip")
+                .tempfile_in(&tmp_dir)?;
 
-        for (disk_path, archive_name) in &handshake_paths {
-            if let Ok(bytes) = std::fs::read(disk_path) {
-                let name = std::path::Path::new(archive_name)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| archive_name.clone());
-                zip.start_file(format!("handshakes/{name}"), options)?;
-                std::io::Write::write_all(&mut zip, &bytes)?;
-            }
-        }
-        if let Ok(entries) = std::fs::read_dir(&cracked_dir) {
-            for entry in entries.flatten() {
-                if entry.path().extension().is_some_and(|e| e == "json") {
-                    if let Ok(bytes) = std::fs::read(entry.path()) {
-                        zip.start_file(
-                            format!("cracked/{}", entry.file_name().to_string_lossy()),
-                            options,
-                        )?;
+            {
+                let mut zip = zip::ZipWriter::new(tmp.as_file());
+                // `SimpleFileOptions` (= `FileOptions<'static, ()>`) is the
+                // zip 2.x way to spell this -- the bare `FileOptions<()>`
+                // from older docs no longer compiles now that
+                // `FileOptions` also carries a lifetime parameter.
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+
+                for (disk_path, archive_name) in &handshake_paths {
+                    if let Ok(bytes) = std::fs::read(disk_path) {
+                        let name = std::path::Path::new(archive_name)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| archive_name.clone());
+                        zip.start_file(format!("handshakes/{name}"), options)?;
                         std::io::Write::write_all(&mut zip, &bytes)?;
                     }
                 }
+                if let Ok(entries) = std::fs::read_dir(&cracked_dir) {
+                    for entry in entries.flatten() {
+                        if entry.path().extension().is_some_and(|e| e == "json") {
+                            if let Ok(bytes) = std::fs::read(entry.path()) {
+                                zip.start_file(
+                                    format!("cracked/{}", entry.file_name().to_string_lossy()),
+                                    options,
+                                )?;
+                                std::io::Write::write_all(&mut zip, &bytes)?;
+                            }
+                        }
+                    }
+                }
+                if let Ok(bytes) = std::fs::read(&potfile) {
+                    zip.start_file("wpa-sec-potfile.txt", options)?;
+                    std::io::Write::write_all(&mut zip, &bytes)?;
+                }
+                zip.finish()?;
+                // `zip` (borrowing `tmp.as_file()`) is dropped here, at the
+                // end of this block, before `tmp.into_temp_path()` needs to
+                // reclaim ownership below.
             }
-        }
-        if let Ok(bytes) = std::fs::read(&potfile) {
-            zip.start_file("wpa-sec-potfile.txt", options)?;
-            std::io::Write::write_all(&mut zip, &bytes)?;
-        }
-        zip.finish()?;
-        Ok(buf.into_inner())
-    })
-    .await;
 
-    match zip_bytes {
-        Ok(Ok(bytes)) => (
-            [
-                (axum::http::header::CONTENT_TYPE, "application/zip"),
-                (
-                    axum::http::header::CONTENT_DISPOSITION,
-                    "attachment; filename=\"pwnghost-loot.zip\"",
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("export failed: {e}"),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("export task panicked: {e}"),
-        )
-            .into_response(),
+            Ok(tmp.into_temp_path())
+        })
+        .await;
+
+    let temp_path = match build_result {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("export failed: {e}"),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("export task panicked: {e}"),
+            )
+                .into_response()
+        }
+    };
+
+    let file = match tokio::fs::File::open(&temp_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("export failed to open temp file: {e}"),
+            )
+                .into_response()
+        }
+    };
+
+    // `_guard` (the `TempPath`) is held alongside the reader stream so the
+    // temp file is deleted only once the whole response body has been
+    // streamed out (or the connection drops and this is dropped early), not
+    // the moment the zip finishes building.
+    let body = axum::body::Body::from_stream(TempFileStream {
+        inner: tokio_util::io::ReaderStream::new(file),
+        _guard: temp_path,
+    });
+
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "application/zip"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"pwnghost-loot.zip\"",
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// Streams a file's bytes while keeping its `TempPath` deletion-guard alive
+/// for the stream's whole lifetime (see `get_loot_export_zip`).
+struct TempFileStream {
+    inner: tokio_util::io::ReaderStream<tokio::fs::File>,
+    _guard: tempfile::TempPath,
+}
+
+impl futures::Stream for TempFileStream {
+    type Item = std::io::Result<axum::body::Bytes>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        std::pin::Pin::new(&mut this.inner).poll_next(cx)
     }
 }
 
@@ -1240,6 +1318,10 @@ mod tests {
 
         let mut state = AppState::default();
         state.wpa_sec_potfile = potfile;
+        // Real default (`/etc/pwnghost/export-tmp`) requires root/SD-card
+        // access this test doesn't have and shouldn't touch -- same
+        // tempdir-override pattern as `cracked_dir`/`wpa_sec_potfile`.
+        state.loot_export_tmp_dir = dir.path().join("export-tmp");
         let state = Arc::new(RwLock::new(state));
 
         let resp = get_loot_export_zip(State(state)).await.into_response();
@@ -1249,5 +1331,32 @@ mod tests {
             .unwrap();
         assert!(body.len() > 4, "expected a real zip, got {} bytes", body.len());
         assert_eq!(&body[0..2], b"PK", "not a valid zip signature");
+    }
+
+    #[tokio::test]
+    async fn export_zip_temp_file_is_deleted_after_the_response_is_fully_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::default();
+        state.loot_export_tmp_dir = dir.path().join("export-tmp");
+        let export_dir = state.loot_export_tmp_dir.clone();
+        let state = Arc::new(RwLock::new(state));
+
+        let resp = get_loot_export_zip(State(state)).await.into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        // Fully drain the streamed body -- this is what actually drops the
+        // `TempFileStream` (and with it the `TempPath` guard).
+        let _ = axum::body::to_bytes(resp.into_body(), 10_485_760)
+            .await
+            .unwrap();
+
+        let leftover: Vec<_> = std::fs::read_dir(&export_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "expected the temp export file to be cleaned up, found: {leftover:?}"
+        );
     }
 }
