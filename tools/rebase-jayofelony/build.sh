@@ -405,6 +405,10 @@ if [ "$KEEP_PWNAGOTCHI" != "1" ]; then
 log "Installing pwnghost-rs ($RUST_TARGET) + overlay"
 install -m 755 "$ARTIFACTS_DIR/$RUST_TARGET/pwnghost-rs" "$ROOT_MNT/usr/local/bin/pwnghost-rs"
 install -m 755 "$ARTIFACTS_DIR/$RUST_TARGET/wlan_keepalive" "$ROOT_MNT/usr/local/bin/wlan_keepalive"
+log "Installing pwnghost-plugind (Python sidecar)"
+install -d -m 755 "$ROOT_MNT/opt/pwnghost-plugind"
+cp -r "$WORK_DIR/plugind/pwnghost_plugind" "$ROOT_MNT/opt/pwnghost-plugind/"
+install -d -m 755 "$ROOT_MNT/etc/pwnghost/plugins"
 fi
 
 # AngryOxide is no longer part of this image (Phase 1 of the rework
@@ -827,7 +831,8 @@ chmod 644 /etc/systemd/system/pwnghost-rs.service \
           /etc/systemd/system/bt-agent.service \
           /etc/systemd/system/bt-pan@.service \
           /etc/systemd/system/healthbeat.service \
-          /etc/systemd/system/healthbeat.timer
+          /etc/systemd/system/healthbeat.timer \
+          /etc/systemd/system/pwnghost-plugind.service
 # The four units above were missing from this list while every other overlay
 # unit was covered, so they kept whatever mode the Windows bind mount handed
 # rsync, and a real boot logged all four:
@@ -852,6 +857,10 @@ systemctl enable zram-log.service zram-data.service rsync-zram.timer buffer-clea
 # removed; without this unit running there is no peer source at all and the
 # dashboard peer count can only ever be zero.
 systemctl enable pwngrid-peer.service 2>/dev/null || true
+# Plugin sidecar (community-style Python plugins). See plan 004
+# (docs/superpowers/specs/004-plugin-sidecar/) for the Rust-side integration
+# this pairs with.
+systemctl enable pwnghost-plugind.service 2>/dev/null || true
 # Diagnostic-only (see the PWNGHOST_LAB_DIAGNOSTICS gate in build.sh and the
 # doc comment in healthbeat.sh): frequent boot-partition health breadcrumb for
 # the active reboot-loop investigation.
