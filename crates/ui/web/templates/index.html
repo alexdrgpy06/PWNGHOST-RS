@@ -200,6 +200,7 @@
   .plugin-name { color: var(--text-strong); font-size: 0.85rem; }
   .plugin-desc { color: var(--dim); font-size: 0.7rem; white-space: normal; }
   .badge { font-size: 0.6rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--dim); border: 1px solid var(--border-soft); border-radius: 4px; padding: 0.05rem 0.3rem; margin-left: 0.4rem; }
+  .badge.err { background: var(--danger); color: #fff; cursor: help; }
   .note { color: var(--dim); font-size: 0.72rem; margin-bottom: 0.6rem; }
   .plugin-actions { display: flex; align-items: center; gap: 0.6rem; flex: none; }
   .plugin-opts-panel {
@@ -635,7 +636,7 @@ function renderPlugins(list) {
 
     const row = document.createElement('div'); row.className = 'plugin-row';
     const meta = document.createElement('div'); meta.className = 'plugin-meta';
-    meta.innerHTML = `<div class="plugin-name">${escapeHtml(p.name)}${p.enabled ? '' : '<span class="badge">off</span>'}</div><div class="plugin-desc">${escapeHtml(PLUGIN_DESC[p.name] || '')}</div>`;
+    meta.innerHTML = `<div class="plugin-name">${escapeHtml(p.name)}${p.enabled ? '' : '<span class="badge">off</span>'}${p.last_error ? `<span class="badge err" title="${escapeHtml(p.last_error)}">error</span>` : ''}</div><div class="plugin-desc">${escapeHtml(PLUGIN_DESC[p.name] || '')}</div>`;
     row.appendChild(meta);
 
     const actions = document.createElement('div'); actions.className = 'plugin-actions';
