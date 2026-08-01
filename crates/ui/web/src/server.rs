@@ -17,8 +17,8 @@ use tracing::info;
 use crate::api::{
     get_blueducky, get_config, get_cracked, get_handshakes, get_loot_export_csv,
     get_loot_export_zip, get_peers, get_plugins, get_session, get_stats_history, get_status,
-    get_ui_frame, get_wpa_sec_cracked, plugin_webhook, reboot_system, toggle_plugin,
-    trigger_blueducky, update_config, update_plugin_options, AppState,
+    get_ui_frame, get_wpa_sec_cracked, plugin_webhook, reboot_system, scan_blueducky_targets,
+    toggle_plugin, trigger_blueducky, update_config, update_plugin_options, AppState,
 };
 
 /// Directory to serve `/static` from. Resolved relative to the running
@@ -77,6 +77,7 @@ pub fn create_router(state: Arc<RwLock<AppState>>) -> Router {
         // define REST-style handlers without method restrictions.
         .route("/api/plugins/:name/webhook/*path", any(plugin_webhook))
         .route("/api/blueducky", get(get_blueducky).post(trigger_blueducky))
+        .route("/api/blueducky/scan", get(scan_blueducky_targets))
         .route("/api/reboot", post(reboot_system))
         // Reverse proxy to the pwnghost-plugind sidecar's own loopback HTTP
         // listener, so a plugin's page/webhook renders inside this same web

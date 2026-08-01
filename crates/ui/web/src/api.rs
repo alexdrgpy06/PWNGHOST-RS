@@ -476,17 +476,70 @@ pub async fn get_blueducky() -> Json<serde_json::Value> {
     }
 }
 
-/// Trigger a blueducky inject now (same path as the PiSugar button's
-/// short-press). Spawns our own binary's `blueducky inject` subcommand
-/// detached; the CLI self-gates on `[plugins.blueducky].enabled`.
-pub async fn trigger_blueducky() -> Json<serde_json::Value> {
+/// Run `pwnghost-rs blueducky scan` and return its plain-text output as
+/// JSON lines, for the web UI's target picker. Same spawn pattern as
+/// `trigger_blueducky` (own binary, own subcommand) -- ui-web has no direct
+/// dependency on the blueducky crate.
+pub async fn scan_blueducky_targets() -> Json<serde_json::Value> {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => return Json(serde_json::json!({"status": "error", "message": e.to_string()})),
     };
-    match tokio::process::Command::new(exe)
+    let output = tokio::process::Command::new(exe)
         .arg("blueducky")
-        .arg("inject")
+        .arg("scan")
+        .env_remove("NOTIFY_SOCKET")
+        .output()
+        .await;
+
+    match output {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            // Parses "score=NNN rssi=N MAC Name" lines (blueducky::run_cli's
+            // Scan output format) into structured entries.
+            let targets: Vec<serde_json::Value> = text
+                .lines()
+                .filter_map(|line| {
+                    let mac = line.split_whitespace().find(|w| w.matches(':').count() == 5)?;
+                    let name = line.splitn(2, mac).nth(1)?.trim();
+                    Some(serde_json::json!({"mac": mac, "name": name}))
+                })
+                .collect();
+            Json(serde_json::json!({"status": "ok", "targets": targets}))
+        }
+        Err(e) => Json(serde_json::json!({"status": "error", "message": e.to_string()})),
+    }
+}
+
+/// Build the `blueducky inject [--target <mac>]` argv from the optional
+/// `target` query param. Pure and side-effect free (no process spawn) so it
+/// can be unit tested directly -- see the doc comment on
+/// `trigger_blueducky_accepts_an_optional_target_param` in the test module
+/// for why the handler itself must NOT be invoked from a `cargo test` run.
+fn blueducky_inject_args(params: &std::collections::HashMap<String, String>) -> Vec<String> {
+    let mut args = vec!["blueducky".to_string(), "inject".to_string()];
+    if let Some(target) = params.get("target") {
+        args.push("--target".to_string());
+        args.push(target.clone());
+    }
+    args
+}
+
+/// Trigger a blueducky inject now (same path as the PiSugar button's
+/// short-press). Spawns our own binary's `blueducky inject` subcommand
+/// detached; the CLI self-gates on `[plugins.blueducky].enabled`. An
+/// optional `?target=<MAC>` query param is forwarded as `--target <mac>` to
+/// aim the injection at a specific device picked from `scan_blueducky_targets`.
+pub async fn trigger_blueducky(
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return Json(serde_json::json!({"status": "error", "message": e.to_string()})),
+    };
+    let args = blueducky_inject_args(&params);
+    match tokio::process::Command::new(exe)
+        .args(&args)
         .env_remove("NOTIFY_SOCKET")
         .spawn()
     {
@@ -1149,6 +1202,32 @@ mod tests {
         // assert against the same formatting the handler actually emits
         // rather than guessing at a case/separator convention.
         assert!(text.contains(&bssid.to_string()));
+    }
+
+    #[test]
+    fn trigger_blueducky_accepts_an_optional_target_param() {
+        // This intentionally does NOT call `trigger_blueducky` itself.
+        // `trigger_blueducky` shells out via `std::env::current_exe()`, which
+        // under `cargo test` *is this very test binary* -- passing it
+        // `blueducky inject` as argv makes Rust's built-in libtest harness
+        // treat "blueducky" as a name filter. That filter matches only this
+        // test (the only test whose name contains "blueducky"), so the
+        // spawned child re-runs this same test, which spawns another child,
+        // recursively, forever: confirmed by direct repro (`ui_web-*.exe
+        // blueducky inject` never terminates on its own; killing the process
+        // tree is the only way to stop it). So this test instead exercises
+        // the pure argv-building helper the handler delegates to, which
+        // covers the same "does a target produce --target <mac>" behavior
+        // with no process-spawn side effect.
+        let empty = std::collections::HashMap::new();
+        assert_eq!(blueducky_inject_args(&empty), vec!["blueducky", "inject"]);
+
+        let mut with_target = std::collections::HashMap::new();
+        with_target.insert("target".to_string(), "AA:BB:CC:DD:EE:FF".to_string());
+        assert_eq!(
+            blueducky_inject_args(&with_target),
+            vec!["blueducky", "inject", "--target", "AA:BB:CC:DD:EE:FF"]
+        );
     }
 
     #[tokio::test]
