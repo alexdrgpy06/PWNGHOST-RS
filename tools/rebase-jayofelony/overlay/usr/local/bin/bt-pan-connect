@@ -152,12 +152,25 @@ dhcpcd -4 "$BNEP" || dhclient "$BNEP" || true
 sleep 1
 GW=$(ip -4 route show dev "$BNEP" 2>/dev/null | awk '/proto/ {print $1; exit}' | cut -d/ -f1)
 if [[ -n "${GW:-}" ]]; then
-    # Derive the .1 gateway of the bnep subnet if no default route exists yet.
-    if ! ip route show default | grep -q "dev $BNEP"; then
-        PHONE_GW="${GW%.*}.1"
-        ip route add default via "$PHONE_GW" dev "$BNEP" metric 50 2>/dev/null || true
-        echo "Installed default route via $PHONE_GW dev $BNEP (metric 50)"
-    fi
+    # Prefer the gateway DHCP actually learned; fall back to the .1 of the
+    # bnep subnet (Android hands out 192.168.44.1, iOS 172.20.10.1).
+    PHONE_GW=$(ip -4 route show default dev "$BNEP" 2>/dev/null | awk '{print $3; exit}')
+    [[ -z "$PHONE_GW" ]] && PHONE_GW="${GW%.*}.1"
+    # Force the tether to OUTRANK the USB gadget link, unconditionally.
+    #
+    # This used to only install a route when none existed via $BNEP, so once
+    # dhcpcd had added its own default the metric-50 route below was never
+    # applied. Observed on hardware: dhcpcd put bnep0 at metric 203 while usb0
+    # sat at 202, so the USB link to the laptop won -- and that laptop was not
+    # sharing its connection, leaving the device with a default route to
+    # nowhere while looking fully connected. Every outbound request died:
+    # the wpa_sec plugin logged `potfile download failed (http=000)` and
+    # `upload failed (http=000)` for exactly this, http=000 meaning the
+    # request never completed at all. `replace` is idempotent, so re-running
+    # this is safe.
+    ip route replace default via "$PHONE_GW" dev "$BNEP" metric 50 2>/dev/null \
+        || ip route add default via "$PHONE_GW" dev "$BNEP" metric 50 2>/dev/null || true
+    echo "Default route via $PHONE_GW dev $BNEP (metric 50, preferred over usb0)"
 else
     echo "WARNING: $BNEP has no DHCP-assigned address -- dhcpcd may still be"
     echo "negotiating, or the phone's tether toggle is off despite NAP connecting."

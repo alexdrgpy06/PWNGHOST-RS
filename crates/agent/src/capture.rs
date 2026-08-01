@@ -172,10 +172,18 @@ impl CaptureManager {
             let hashcat_tmp = pcapng.with_extension("22000");
             match self.extract_handshake(&pcapng, &hashcat_tmp).await? {
                 Some(bssid) => {
+                    // bettercap names its per-AP staging files
+                    // "<essid>_<bssid>.pcap", so the network name is already
+                    // sitting in the filename. This used to pass `None`, so
+                    // every promoted capture landed as "unknown_<bssid>_<ts>"
+                    // and the handshake directory was unreadable at a glance
+                    // -- upstream pwnagotchi names them by SSID.
+                    let essid = essid_from_staging_name(&pcapng);
                     let final_pcapng = self
-                        .move_to_final(&pcapng, &hashcat_tmp, bssid, None)
+                        .move_to_final(&pcapng, &hashcat_tmp, bssid, essid.as_deref())
                         .await?;
                     let mut handshake = Handshake::new(bssid, Channel::new(1).unwrap());
+                    handshake.ssid = essid;
                     handshake.pcapng_path = final_pcapng.display().to_string();
                     handshake.hashcat_path =
                         final_pcapng.with_extension("22000").display().to_string();
@@ -213,6 +221,62 @@ impl CaptureManager {
         }
 
         Ok(handshakes)
+    }
+
+    /// Rebuild `Handshake` records from what is already in the final
+    /// directory.
+    ///
+    /// The running agent only ever knew about handshakes captured during the
+    /// current process lifetime, so the web UI's handshake list started empty
+    /// on every restart and every previously-captured handshake was invisible
+    /// -- even though the files were sitting right there. Called once at
+    /// startup to seed that list from disk.
+    ///
+    /// Filenames are `<essid>_<bssid>_<YYYYmmdd-HHMMSS>.pcapng` as written by
+    /// [`Self::move_to_final`]. `captured_at` comes from the file's mtime
+    /// rather than the name, since the mtime survives a rename and needs no
+    /// format guessing.
+    pub async fn load_existing(&self) -> Result<Vec<Handshake>> {
+        let mut out = Vec::new();
+        if !self.final_dir.exists() {
+            return Ok(out);
+        }
+        let mut entries = fs::read_dir(&self.final_dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "pcapng") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            // Split from the right: the last two fields are bssid and
+            // timestamp, so an ESSID containing '_' survives intact.
+            let mut parts = stem.rsplitn(3, '_');
+            let _timestamp = parts.next();
+            let Some(bssid) = parts.next().and_then(mac_from_hex12) else {
+                continue;
+            };
+            let essid = parts.next().filter(|s| !s.is_empty() && *s != "unknown");
+
+            let mut handshake = Handshake::new(bssid, Channel::new(1).unwrap());
+            handshake.ssid = essid.map(|s| s.to_string());
+            handshake.pcapng_path = path.display().to_string();
+            handshake.hashcat_path = path.with_extension("22000").display().to_string();
+            handshake.validated = true;
+            if let Ok(meta) = entry.metadata().await {
+                if let Some(ts) = meta.modified().ok().and_then(|t| {
+                    t.duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .and_then(|d| DateTime::<Utc>::from_timestamp(d.as_secs() as i64, 0))
+                }) {
+                    handshake.captured_at = ts;
+                }
+            }
+            out.push(handshake);
+        }
+        out.sort_by_key(|h| h.captured_at);
+        Ok(out)
     }
 
     /// Clean up old staging files
@@ -262,6 +326,34 @@ async fn move_across_fs(from: &Path, to: &Path) -> Result<()> {
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// Parse a 12-character, separator-free hex BSSID (the form used both in
+/// hashcat 22000 fields and in our own capture filenames).
+fn mac_from_hex12(hex: &str) -> Option<MacAddr> {
+    if hex.len() != 12 {
+        return None;
+    }
+    let mut octets = [0u8; 6];
+    for (i, octet) in octets.iter_mut().enumerate() {
+        *octet = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(MacAddr::from_octets(octets))
+}
+
+/// The ESSID bettercap encoded into a staging filename (`<essid>_<bssid>.pcap`).
+///
+/// Returns `None` when the trailing field isn't a BSSID, so an unexpected
+/// naming scheme degrades to "no SSID" rather than inventing one from whatever
+/// text happened to precede the last underscore.
+fn essid_from_staging_name(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let (essid, bssid) = stem.rsplit_once('_')?;
+    mac_from_hex12(bssid)?;
+    if essid.is_empty() {
+        return None;
+    }
+    Some(essid.to_string())
 }
 
 /// Extract the AP BSSID from a hashcat 22000-format file's contents.

@@ -372,14 +372,21 @@ if [ "$KEEP_PWNAGOTCHI" = "1" ]; then
 else
 log "Stripping Python pwnagotchi/pwngrid stack (keeping bettercap's binary)"
 chroot "$ROOT_MNT" /bin/bash -euo pipefail -c '
-systemctl disable pwnagotchi.service pwngrid-peer.service 2>/dev/null || true
+systemctl disable pwnagotchi.service 2>/dev/null || true
 rm -f /etc/systemd/system/pwnagotchi.service \
-      /etc/systemd/system/bettercap.service \
-      /etc/systemd/system/pwngrid-peer.service
+      /etc/systemd/system/bettercap.service
 rm -f /usr/bin/pwnagotchi /usr/bin/pwnagotchi-launcher /usr/local/bin/pwnagotchi
+# pwngrid (the Go mesh peer daemon) is deliberately KEPT: it is what makes
+# peers work at all. The Rust MeshManager encodes and decodes mesh
+# information elements correctly but nothing ever feeds it real data, so
+# with pwngrid deleted the peer count was structurally pinned at zero and no
+# amount of UI work could change that. jayofelony ships a working
+# pwngrid-peer.service and a prebuilt /usr/local/bin/pwngrid, so the cheapest
+# correct answer is to stop removing them and re-enable the unit below,
+# rather than author a replacement. Its keys live in /etc/pwnagotchi, which
+# this strip leaves in place.
 rm -rf /home/pi/.pwn /home/pi/bettercap /home/pi/pwngrid
 rm -f /home/pi/firmware-nexmon_0.2_all.deb.1 /home/pi/firmware-nexmon_0.2_all.deb.2
-rm -f /usr/local/bin/pwngrid
 rm -rf /usr/local/go
 rm -rf /root/.cargo /root/.rustup
 # v2.8.9-style system-wide pip install (no isolated venv) -- remove the
@@ -834,6 +841,10 @@ chmod 644 /etc/systemd/system/pwnghost-rs.service \
 # Raspberry Pi OS does via raspi-config.
 systemctl enable pwnghost-rs.service bettercap.service wlan_keepalive.service wifi-country.service
 systemctl enable zram-log.service zram-data.service rsync-zram.timer buffer-cleaner.timer bootlog.service safe-shutdown.service 2>/dev/null || true
+# Mesh peers. See the strip step above for why pwngrid is kept rather than
+# removed; without this unit running there is no peer source at all and the
+# dashboard peer count can only ever be zero.
+systemctl enable pwngrid-peer.service 2>/dev/null || true
 # Diagnostic-only (see the PWNGHOST_LAB_DIAGNOSTICS gate in build.sh and the
 # doc comment in healthbeat.sh): frequent boot-partition health breadcrumb for
 # the active reboot-loop investigation.

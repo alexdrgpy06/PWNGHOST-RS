@@ -71,20 +71,65 @@ pub enum LiveUpdate {
     },
 }
 
+/// How many feed events to retain for replay to newly-connected clients.
+const HISTORY_LIMIT: usize = 200;
+
 /// WebSocket manager for broadcasting updates
 pub struct WebSocketManager {
     sender: broadcast::Sender<LiveUpdate>,
+    /// Recent feed events, replayed to each client on connect.
+    ///
+    /// A `broadcast` channel only ever delivers to subscribers that already
+    /// existed when a message was sent, so a browser opening the dashboard saw
+    /// a completely empty activity feed until the next event happened to fire
+    /// -- and a page refresh threw away everything it had accumulated. That
+    /// read as "live activity shows nothing", even on a device that had been
+    /// capturing all along.
+    ///
+    /// A plain `std::sync::Mutex` is deliberate: it is only ever held for a
+    /// push or a clone, never across an `.await`, so it cannot participate in
+    /// the kind of lock-across-await stall that took the main loop down.
+    history: std::sync::Mutex<std::collections::VecDeque<LiveUpdate>>,
 }
 
 impl WebSocketManager {
     pub fn new() -> Self {
         let (sender, _) = broadcast::channel(100);
-        Self { sender }
+        Self {
+            sender,
+            history: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        }
     }
 
     /// Broadcast update to all connected clients
     pub fn broadcast(&self, update: LiveUpdate) {
+        // Only the discrete feed events are worth replaying. `Session` and
+        // `Status` are high-frequency samples where only the newest value has
+        // any meaning -- replaying 200 stale ones would just be noise, and a
+        // fresh one arrives within a tick anyway.
+        if matches!(
+            update,
+            LiveUpdate::Activity { .. }
+                | LiveUpdate::Handshake { .. }
+                | LiveUpdate::Peer { .. }
+                | LiveUpdate::PeerLost { .. }
+        ) {
+            if let Ok(mut history) = self.history.lock() {
+                if history.len() >= HISTORY_LIMIT {
+                    history.pop_front();
+                }
+                history.push_back(update.clone());
+            }
+        }
         let _ = self.sender.send(update);
+    }
+
+    /// Snapshot of the retained feed events, oldest first.
+    pub fn history(&self) -> Vec<LiveUpdate> {
+        self.history
+            .lock()
+            .map(|h| h.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Subscribe to updates
@@ -100,11 +145,24 @@ impl WebSocketManager {
 
 /// Handle individual WebSocket connection
 async fn handle_socket(socket: WebSocket, manager: Arc<WebSocketManager>) {
+    // Subscribe BEFORE snapshotting the history, so an event landing between
+    // the two is duplicated rather than dropped. A repeated line in the feed is
+    // harmless; a missing one is the bug this is fixing.
     let mut broadcast_rx = manager.subscribe();
+    let backlog = manager.history();
     let (mut sender, mut receiver_ws) = socket.split();
 
     // Spawn task to forward broadcasts to WebSocket
     let send_task = tokio::spawn(async move {
+        // Replay what happened before this client connected, so the feed is
+        // populated on page load instead of blank until the next event.
+        for update in backlog {
+            if let Ok(msg) = serde_json::to_string(&update) {
+                if sender.send(Message::Text(msg)).await.is_err() {
+                    return;
+                }
+            }
+        }
         while let Ok(update) = broadcast_rx.recv().await {
             if let Ok(msg) = serde_json::to_string(&update) {
                 if sender.send(Message::Text(msg)).await.is_err() {

@@ -17,6 +17,7 @@ use ui::web::api::WebhookRequest;
 use ui::web::WebServer;
 
 mod bootcfg;
+mod pwngrid;
 
 /// Minimal `sd_notify(3)` client.
 ///
@@ -859,6 +860,20 @@ async fn main() -> anyhow::Result<()> {
     if boot_cfg.healer_rebuild {
         warn!("Healer SoftRecover interface rebuild ENABLED via boot partition (unloads brcmfmac)");
     }
+    // Seed the web UI's handshake list from what's already on disk, so the
+    // dashboard shows previously captured handshakes immediately instead of
+    // starting empty on every restart and only ever showing what this one
+    // process happened to catch.
+    if let Some(ref state_arc) = web_state {
+        match capture_manager.load_existing().await {
+            Ok(existing) if !existing.is_empty() => {
+                info!("Loaded {} existing handshakes from disk", existing.len());
+                state_arc.write().await.handshakes_list = existing;
+            }
+            Ok(_) => {}
+            Err(e) => warn!("Could not load existing handshakes: {}", e),
+        }
+    }
     agent.capture_manager = Some(Arc::new(capture_manager));
     // Previously never consulted at all -- see `Agent::is_whitelisted`'s
     // doc comment for the real-world consequence this had.
@@ -1087,6 +1102,11 @@ async fn main() -> anyhow::Result<()> {
     // than from a `select!` arm. See the `liveness` module docs for why that
     // distinction is the whole bug.
     let heartbeat = liveness::Heartbeat::new();
+
+    // Mesh peers, fetched from pwngrid on the epoch tick and cached here so the
+    // much faster display tick can render them without re-querying.
+    let pwngrid_client = Arc::new(pwngrid::PwngridClient::default());
+    let mut latest_peers: Vec<pwncore::Peer> = Vec::new();
 
     // Periodic recovery save, throttled to `recovery_manager.save_interval()`
     // (real wall-clock time, independent of the epoch tick rate) rather than
@@ -1370,6 +1390,20 @@ async fn main() -> anyhow::Result<()> {
                                         format!("{:?}", hs.handshake_type),
                                     );
                                 }
+
+                                // Record it in the list `/api/handshakes`
+                                // serves. That field was declared on AppState
+                                // and read by `get_handshakes`, but nothing in
+                                // the entire codebase ever assigned it -- so
+                                // the endpoint returned `[]` forever and the
+                                // dashboard's handshake table was permanently
+                                // empty no matter how many captures landed.
+                                // The WebSocket broadcast above only reaches
+                                // clients connected at that instant, which is
+                                // why a page refresh appeared to "lose" them.
+                                if let Some(ref state_arc) = web_state {
+                                    state_arc.write().await.handshakes_list.push(hs);
+                                }
                             }
                         }
                         Err(e) => warn!("Capture processing failed: {}", e),
@@ -1392,12 +1426,40 @@ async fn main() -> anyhow::Result<()> {
                 // personality engine (peers affect mood - see
                 // `Personality::compute_mood`).
                 mesh_manager.cleanup_stale().await;
-                let peers: Vec<pwncore::Peer> = mesh_manager
-                    .active_peers()
-                    .await
-                    .into_iter()
-                    .map(|mp| mp.peer)
-                    .collect();
+                // Peers come from pwngrid, the Go mesh daemon. `MeshManager`
+                // is a complete mesh-IE codec that nothing ever feeds with
+                // real data (see src/pwngrid.rs), so on its own it reports
+                // zero peers forever -- which is exactly what the dashboard
+                // showed. A missing or stopped pwngrid degrades to "no peers"
+                // rather than an error path, so this is safe on a build where
+                // the daemon isn't installed.
+                const PWNGRID_JOIN_TIMEOUT: std::time::Duration =
+                    std::time::Duration::from_secs(5);
+                let grid = pwngrid_client.clone();
+                let fetched = tokio::time::timeout(
+                    PWNGRID_JOIN_TIMEOUT,
+                    tokio::task::spawn_blocking(move || grid.peers()),
+                )
+                .await;
+                let peers: Vec<pwncore::Peer> = match fetched {
+                    Ok(Ok(Ok(p))) => p,
+                    Ok(Ok(Err(e))) => {
+                        debug!("pwngrid peer fetch failed: {}", e);
+                        Vec::new()
+                    }
+                    Ok(Err(e)) => {
+                        warn!("pwngrid peer task panicked: {}", e);
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        warn!(
+                            "pwngrid peer fetch timed out after {:?}",
+                            PWNGRID_JOIN_TIMEOUT
+                        );
+                        Vec::new()
+                    }
+                };
+                latest_peers = peers.clone();
                 agent.update_peers(peers.clone());
 
                 // Peer diff for on_peer_detected / on_peer_lost
@@ -1465,7 +1527,16 @@ async fn main() -> anyhow::Result<()> {
                         state.mood = agent.current_mood();
                         state.face = face.to_string();
                         state.phrase = phrase.clone();
-                        state.handshakes = agent.epoch_tracker.current.handshakes_this_epoch;
+                        // The CUMULATIVE total, not `handshakes_this_epoch`.
+                        // This used to be the per-epoch counter, which resets
+                        // every epoch (15s by default) -- so the dashboard's
+                        // handshake count read 0 almost all the time and
+                        // "went away on refresh" even though captures were
+                        // landing on disk. The per-epoch figure is still the
+                        // right thing for the e-ink PWND slot (that matches
+                        // pwnagotchi's own display), just not for a status API
+                        // that a browser polls at arbitrary moments.
+                        state.handshakes = stats.handshakes;
                         state.level = stats.level;
                         state.xp = stats.xp;
                         state.peers = peers.clone();
@@ -1540,6 +1611,17 @@ async fn main() -> anyhow::Result<()> {
                                 warn!("bettercap wifi.deauth failed: {}", e);
                             }
                         }
+                        // Surface the attack in the live feed. Deauth and
+                        // associate are the agent's main visible activity, and
+                        // they only ever went to the log -- so the dashboard's
+                        // feed had almost nothing to show between handshakes.
+                        if let Some(ref state_arc) = web_state {
+                            let ws = state_arc.read().await.ws_manager.clone();
+                            ws.broadcast_activity(
+                                "info".to_string(),
+                                format!("Deauthenticating {target_name}"),
+                            );
+                        }
                         // Fire plugin hook so plugins are aware of the intent
                         if let Err(e) = agent
                             .plugins
@@ -1567,6 +1649,14 @@ async fn main() -> anyhow::Result<()> {
                             {
                                 warn!("bettercap wifi.assoc failed: {}", e);
                             }
+                        }
+                        // Same rationale as the deauth feed event above.
+                        if let Some(ref state_arc) = web_state {
+                            let ws = state_arc.read().await.ws_manager.clone();
+                            ws.broadcast_activity(
+                                "info".to_string(),
+                                format!("Associating to {target_name}"),
+                            );
                         }
                         // Fire plugin hook.
                         if let Err(e) = agent
@@ -1690,12 +1780,12 @@ async fn main() -> anyhow::Result<()> {
                         // text for 60s, then it reverts. Manual still wins.
                         blueducky_mode_code().unwrap_or_else(|| "AUTO".to_string())
                     };
-                    let peers: Vec<pwncore::Peer> = mesh_manager
-                        .active_peers()
-                        .await
-                        .into_iter()
-                        .map(|mp| mp.peer)
-                        .collect();
+                    // Reuse the peer list the epoch arm already fetched from
+                    // pwngrid rather than hitting the daemon again on every
+                    // ~1s display tick: this arm redraws far more often than
+                    // peers can plausibly change, and it must stay well inside
+                    // the watchdog budget.
+                    let peers = latest_peers.clone();
                     let friend = closest_peer_face_and_line(&peers);
                     // Animate the gaze during passive recon so the idle
                     // screen moves every second like real pwnagotchi,
