@@ -439,8 +439,15 @@ export DEBIAN_FRONTEND=noninteractive
 # in a row. Retry the whole update+install a few times with backoff
 # rather than letting one flaky window fail the entire multi-minute image
 # build.
+# hashcat: local WPA cracking backend for the pwncrack plugin
+# (crates/lua/pwncrack.lua). Previously never installed, so pwncrack
+# self-disabled on every real boot ("hashcat not found in PATH, local
+# cracking disabled") and /api/cracked could only ever return []. CPU-only
+# package (no GPU/OpenCL runtime pulled in) -- fine on a Pi Zero 2W's
+# Cortex-A53, just slow, which is exactly why pwncrack already bounds
+# every run with a 60s timeout.
 for attempt in 1 2 3 4 5; do
-    if apt-get update && apt-get install -y --no-install-recommends curl ca-certificates hcxtools iw bluez-tools; then
+    if apt-get update && apt-get install -y --no-install-recommends curl ca-certificates hcxtools iw bluez-tools hashcat; then
         break
     fi
     if [ \"\$attempt\" = 5 ]; then

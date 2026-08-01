@@ -56,6 +56,16 @@ local function shell_quote(s)
   return "'" .. s:gsub("'", "'\\''") .. "'"
 end
 
+local function tool_available_pwncrack(name)
+  local p = io.popen("command -v " .. name .. " 2>/dev/null")
+  if not p then
+    return false
+  end
+  local out = trim(p:read("*l"))
+  p:close()
+  return out ~= nil and #out > 0
+end
+
 local function find_hashcat()
   local p = io.popen("command -v hashcat 2>/dev/null")
   if not p then
@@ -97,9 +107,19 @@ end
 function on_ready()
   hashcat_bin = find_hashcat()
   wordlist = read_wordlist()
+  local have_systemd_run = tool_available_pwncrack("systemd-run")
 
   if not hashcat_bin then
     io.stderr:write("pwncrack: hashcat not found in PATH, local cracking disabled\n")
+    return true
+  end
+  if not have_systemd_run then
+    -- Refuse to run unconfined: hashcat as a bare child of pwnghost-rs.service
+    -- shares its MemoryMax=200M cgroup, so a large wordlist could OOM-kill
+    -- the entire agent, not just the cracking job. systemd-run --scope is
+    -- how this stays isolated; if it's missing, disable rather than run
+    -- unconfined.
+    io.stderr:write("pwncrack: systemd-run not found, refusing to run hashcat unconfined, local cracking disabled\n")
     return true
   end
   if not wordlist then
@@ -115,7 +135,7 @@ function on_ready()
   wl:close()
 
   ready = true
-  io.stderr:write("pwncrack: ready (hashcat=" .. hashcat_bin .. ", wordlist=" .. wordlist .. ")\n")
+  io.stderr:write("pwncrack: ready (hashcat=" .. hashcat_bin .. ", wordlist=" .. wordlist .. ", isolated via systemd-run --scope)\n")
   return true
 end
 
@@ -134,14 +154,22 @@ function on_handshake()
   os.remove(out_file)
 
   -- --potfile-disable + our own -o scopes the result to this one
-  -- handshake instead of hashcat's shared global potfile; `timeout` bounds
+  -- handshake instead of hashcat's shared global potfile. `timeout` bounds
   -- a worst-case dictionary run so one slow/large wordlist can't stall the
-  -- epoch loop indefinitely. Every interpolated value is shell_quote()'d,
-  -- not just naively wrapped in "%s" -- handshake_path/wordlist ultimately
-  -- trace back to a capture filename / user-edited config.toml value, and
-  -- neither is guaranteed free of shell metacharacters.
+  -- epoch loop indefinitely. `systemd-run --scope --collect -p
+  -- MemoryMax=256M` runs hashcat in its OWN cgroup, separate from
+  -- pwnghost-rs.service's MemoryMax=200M -- without this, a large wordlist
+  -- risks OOM-killing the entire agent process, not just the cracking job.
+  -- `--collect` auto-removes the transient unit once it exits so these
+  -- don't accumulate. `--wait` keeps this call blocking, matching the
+  -- previous behavior os.execute() relied on. Not yet confirmed on real
+  -- hardware that a root-owned systemd service can invoke `systemd-run
+  -- --scope` against the system manager without extra permission --
+  -- verify on first real flash per this project's own "never claim
+  -- hardware-verified without on-device confirmation" convention.
   local cmd = string.format(
-    'timeout %d %s -m 22000 -a 0 %s %s --potfile-disable -o %s --force >/dev/null 2>&1',
+    'timeout %d systemd-run --scope --collect --wait -p MemoryMax=256M -- ' ..
+    '%s -m 22000 -a 0 %s %s --potfile-disable -o %s --force >/dev/null 2>&1',
     TIMEOUT_SECS, shell_quote(hashcat_bin), shell_quote(handshake_path), shell_quote(wordlist), shell_quote(out_file)
   )
   local started = os.time()
