@@ -236,6 +236,7 @@
       <button data-tab="config">Config</button>
       <button data-tab="plugins">Plugins</button>
       <button data-tab="cracked">Cracked</button>
+      <button data-tab="blueducky">BlueDucky</button>
     </nav>
   </header>
 
@@ -392,6 +393,26 @@
         <div class="empty" id="cracked-empty">Nothing cracked yet — needs pwncrack (hashcat + wordlist) or a configured wpa-sec api_key.</div>
       </section>
     </div>
+
+    <!-- ============ BLUEDUCKY ============ -->
+    <div class="tab-panel" id="tab-blueducky">
+      <section>
+        <div class="section-head"><h2>Nearby targets</h2><button class="btn" id="bd-scan">scan</button></div>
+        <div class="scroll-x"><table>
+          <thead><tr><th>MAC</th><th>Name</th><th></th></tr></thead>
+          <tbody id="bd-targets-body"></tbody>
+        </table></div>
+        <div class="empty" id="bd-targets-empty">No scan yet.</div>
+      </section>
+      <section>
+        <div class="section-head"><h2>Attempt history</h2><button class="btn" id="bd-history-refresh">refresh</button></div>
+        <div class="scroll-x"><table>
+          <thead><tr><th>When</th><th>Target</th><th>Result</th><th>Error</th></tr></thead>
+          <tbody id="bd-history-body"></tbody>
+        </table></div>
+        <div class="empty" id="bd-history-empty">No attempts yet.</div>
+      </section>
+    </div>
   </main>
 
   <footer>PWNGHOST-RS — live via WebSocket, falls back to polling if disconnected.</footer>
@@ -485,6 +506,7 @@ function showTab(name) {
   if (name === 'stats' && !loadedTabs.stats) { loadStats(); loadedTabs.stats = true; }
   if (name === 'terminal') initTerminal();
   if (name === 'logs') initLogs();
+  if (name === 'blueducky') loadBlueduckyHistory();
 }
 $('tabs').addEventListener('click', (e) => { if (e.target.dataset.tab) showTab(e.target.dataset.tab); });
 
@@ -848,6 +870,53 @@ function initLogs() {
     out.scrollTop = out.scrollHeight;
   };
 }
+
+/* ---------- BlueDucky ---------- */
+async function scanBlueducky() {
+  const body = $('bd-targets-body'); body.innerHTML = '<tr><td colspan="3">scanning…</td></tr>';
+  try {
+    const r = await fetch('/api/blueducky/scan');
+    const b = await r.json();
+    renderBlueduckyTargets(b.targets || []);
+  } catch (e) { body.innerHTML = ''; }
+}
+function renderBlueduckyTargets(targets) {
+  const body = $('bd-targets-body'); body.innerHTML = '';
+  $('bd-targets-empty').style.display = targets.length ? 'none' : 'block';
+  targets.forEach(t => {
+    const tr = document.createElement('tr');
+    const btn = document.createElement('button');
+    btn.className = 'btn primary'; btn.textContent = 'target';
+    btn.addEventListener('click', () => triggerBlueduckyTarget(t.mac));
+    const actionTd = document.createElement('td'); actionTd.appendChild(btn);
+    tr.innerHTML = `<td>${escapeHtml(t.mac)}</td><td>${escapeHtml(t.name)}</td>`;
+    tr.appendChild(actionTd);
+    body.appendChild(tr);
+  });
+}
+function triggerBlueduckyTarget(mac) {
+  fetch('/api/blueducky?target=' + encodeURIComponent(mac), { method: 'POST' })
+    .then(() => setTimeout(loadBlueduckyHistory, 3000))
+    .catch(() => {});
+}
+async function loadBlueduckyHistory() {
+  try {
+    const r = await fetch('/api/blueducky'); if (!r.ok) return;
+    const s = await r.json();
+    renderBlueduckyHistory(s.history || []);
+  } catch (e) {}
+}
+function renderBlueduckyHistory(history) {
+  const body = $('bd-history-body'); body.innerHTML = '';
+  $('bd-history-empty').style.display = history.length ? 'none' : 'block';
+  [...history].reverse().forEach(h => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${h.unix_time ? fmtAgo(h.unix_time) : '—'}</td><td>${escapeHtml(h.target_name || h.target_mac || '—')}</td><td>${escapeHtml(h.action || '—')}</td><td>${escapeHtml(h.error || '')}</td>`;
+    body.appendChild(tr);
+  });
+}
+$('bd-scan')?.addEventListener('click', scanBlueducky);
+$('bd-history-refresh')?.addEventListener('click', loadBlueduckyHistory);
 
 /* ---------- Fetchers ---------- */
 async function loadStatus() { try { const r = await fetch('/api/status'); if (!r.ok) return; const s = await r.json(); applySession(s); applyStatusExtras(s); } catch (e) {} }
