@@ -114,6 +114,8 @@
     border: 1px solid var(--border-soft); border-radius: 8px; padding: 0.55rem 0.8rem;
     background: linear-gradient(var(--panel), var(--panel-2));
   }
+  .chart { width: 100%; height: 120px; background: var(--panel-2); border: 1px solid var(--border-soft); border-radius: var(--radius); }
+  .chart polyline { fill: none; stroke: var(--accent); stroke-width: 2; }
   .k { color: var(--dim); font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.05em; }
   .v { font-size: 1.15rem; color: var(--text-strong); }
 
@@ -227,6 +229,7 @@
     </div>
     <nav class="tabs" id="tabs">
       <button data-tab="dashboard" class="active">Dashboard</button>
+      <button data-tab="stats">Stats</button>
       <button data-tab="config">Config</button>
       <button data-tab="plugins">Plugins</button>
       <button data-tab="cracked">Cracked</button>
@@ -288,6 +291,20 @@
           <div class="empty" id="hs-empty">No handshakes captured yet.</div>
         </section>
       </div>
+    </div>
+
+    <!-- ============ STATS ============ -->
+    <div class="tab-panel" id="tab-stats">
+      <section>
+        <div class="section-head"><h2>Handshakes per epoch</h2><button class="btn" id="stats-refresh">refresh</button></div>
+        <svg id="chart-handshakes" class="chart" viewBox="0 0 600 120" preserveAspectRatio="none"></svg>
+        <div class="empty" id="stats-empty">No epoch history yet.</div>
+      </section>
+      <section>
+        <div class="section-head"><h2>APs found per epoch</h2></div>
+        <svg id="chart-aps" class="chart" viewBox="0 0 600 120" preserveAspectRatio="none"></svg>
+      </section>
+      <p class="note">In-memory only -- resets when the agent restarts (up to the last 1000 epochs).</p>
     </div>
 
     <!-- ============ CONFIG ============ -->
@@ -438,6 +455,7 @@ function showTab(name) {
   if (name === 'config' && !loadedTabs.config) { loadConfig(); loadedTabs.config = true; }
   if (name === 'plugins' && !loadedTabs.plugins) { loadPlugins(); loadedTabs.plugins = true; }
   if (name === 'cracked' && !loadedTabs.cracked) { loadCracked(); loadedTabs.cracked = true; }
+  if (name === 'stats' && !loadedTabs.stats) { loadStats(); loadedTabs.stats = true; }
 }
 $('tabs').addEventListener('click', (e) => { if (e.target.dataset.tab) showTab(e.target.dataset.tab); });
 
@@ -743,6 +761,31 @@ function renderCracked(list) {
   });
 }
 
+/* ---------- Stats ---------- */
+async function loadStats() {
+  try {
+    const r = await fetch('/api/stats/history');
+    if (!r.ok) return;
+    renderStats(await r.json());
+  } catch (e) {}
+}
+function sparkline(svgId, values, max) {
+  const svg = $(svgId);
+  if (!values.length) { svg.innerHTML = ''; return; }
+  const w = 600, h = 120;
+  const step = values.length > 1 ? w / (values.length - 1) : 0;
+  const points = values.map((v, i) => `${(i * step).toFixed(1)},${(h - (v / (max || 1)) * h).toFixed(1)}`).join(' ');
+  svg.innerHTML = `<polyline points="${points}" />`;
+}
+function renderStats(history) {
+  $('stats-empty').style.display = (!history || !history.length) ? 'block' : 'none';
+  if (!history || !history.length) return;
+  const hs = history.map(e => e.handshakes_this_epoch || 0);
+  const aps = history.map(e => e.aps_found || 0);
+  sparkline('chart-handshakes', hs, Math.max(1, ...hs));
+  sparkline('chart-aps', aps, Math.max(1, ...aps));
+}
+
 /* ---------- Fetchers ---------- */
 async function loadStatus() { try { const r = await fetch('/api/status'); if (!r.ok) return; const s = await r.json(); applySession(s); applyStatusExtras(s); } catch (e) {} }
 async function loadPeers() { try { const r = await fetch('/api/peers'); if (!r.ok) return; renderPeers(await r.json()); } catch (e) {} }
@@ -759,6 +802,7 @@ $('cfg-save-raw').addEventListener('click', saveConfigRaw);
 $('cfg-revert').addEventListener('click', () => { if (lastConfig) renderConfig(lastConfig); });
 $('plugins-refresh').addEventListener('click', loadPlugins);
 $('cracked-refresh').addEventListener('click', loadCracked);
+$('stats-refresh')?.addEventListener('click', loadStats);
 $('reboot-btn').addEventListener('click', () => {
   if (!confirm('Reboot the device now?')) return;
   fetch('/api/reboot', { method: 'POST' }).catch(() => {});
