@@ -232,6 +232,7 @@
       <button data-tab="dashboard" class="active">Dashboard</button>
       <button data-tab="stats">Stats</button>
       <button data-tab="terminal">Terminal</button>
+      <button data-tab="logs">Logs</button>
       <button data-tab="config">Config</button>
       <button data-tab="plugins">Plugins</button>
       <button data-tab="cracked">Cracked</button>
@@ -314,6 +315,14 @@
       <section>
         <div class="section-head"><h2>Terminal</h2><span class="k">unauthenticated -- see project docs</span></div>
         <div id="terminal-container" style="height:60vh;"></div>
+      </section>
+    </div>
+
+    <!-- ============ LOGS ============ -->
+    <div class="tab-panel" id="tab-logs">
+      <section>
+        <div class="section-head"><h2>Live logs</h2><span class="k" id="logs-hint">pwnghost-rs, bettercap, pwngrid-peer</span></div>
+        <div class="scroll-x"><pre id="logs-output" class="activity-log"></pre></div>
       </section>
     </div>
 
@@ -475,6 +484,7 @@ function showTab(name) {
   if (name === 'cracked' && !loadedTabs.cracked) { loadCracked(); loadedTabs.cracked = true; }
   if (name === 'stats' && !loadedTabs.stats) { loadStats(); loadedTabs.stats = true; }
   if (name === 'terminal') initTerminal();
+  if (name === 'logs') initLogs();
 }
 $('tabs').addEventListener('click', (e) => { if (e.target.dataset.tab) showTab(e.target.dataset.tab); });
 
@@ -823,6 +833,20 @@ function initTerminal() {
   termInstance.onData((data) => {
     if (termSocket.readyState === WebSocket.OPEN) termSocket.send(data);
   });
+}
+
+/* ---------- Logs ---------- */
+let logsSocket = null;
+function initLogs() {
+  if (logsSocket) return;
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  logsSocket = new WebSocket(`${proto}//${location.host}/ws/logs`);
+  logsSocket.onmessage = (ev) => {
+    const out = $('logs-output');
+    out.textContent += ev.data + '\n';
+    if (out.textContent.length > 200000) out.textContent = out.textContent.slice(-100000);
+    out.scrollTop = out.scrollHeight;
+  };
 }
 
 /* ---------- Fetchers ---------- */
