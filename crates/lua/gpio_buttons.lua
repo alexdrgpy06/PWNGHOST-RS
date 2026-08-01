@@ -104,13 +104,11 @@ function on_ready()
   local long_press_secs = tonumber(read_config_value("plugins.gpio_buttons", "long_press_secs")) or 3
 
   if pin == 3 and i2c1_active() then
+    plugin_last_error =
+      "GPIO3 is also I2C1 SCL and I2C1 is active (dtparam=i2c_arm=on) -- " ..
+      "gpiomon cannot claim it. Disable I2C1 or change [plugins.gpio_buttons] pin."
     io.stderr:write(
-      "[gpio_buttons] GPIO3 is also I2C1 SCL and I2C1 is active " ..
-      "(dtparam=i2c_arm=on) -- the kernel owns this line and gpiomon " ..
-      "cannot claim it. The button will not work until you either " ..
-      "disable I2C1 (comment out dtparam=i2c_arm=on in /boot/config.txt " ..
-      "if this device doesn't need it) or set [plugins.gpio_buttons] pin " ..
-      "to a GPIO not used by I2C1/SPI/the e-ink display.\n"
+      "[gpio_buttons] " .. plugin_last_error .. "\n"
     )
     return true
   end
