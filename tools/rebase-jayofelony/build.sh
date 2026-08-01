@@ -405,6 +405,18 @@ if [ "$KEEP_PWNAGOTCHI" != "1" ]; then
 log "Installing pwnghost-rs ($RUST_TARGET) + overlay"
 install -m 755 "$ARTIFACTS_DIR/$RUST_TARGET/pwnghost-rs" "$ROOT_MNT/usr/local/bin/pwnghost-rs"
 install -m 755 "$ARTIFACTS_DIR/$RUST_TARGET/wlan_keepalive" "$ROOT_MNT/usr/local/bin/wlan_keepalive"
+# static/ must live next to the binary, not be found via CWD (see
+# server.rs's static_dir() -- pwnghost-rs.service's CWD is "/", not the
+# binary's directory, which is exactly why /static/* 404'd before this
+# fix). Staged into $ARTIFACTS_DIR/static the same way the cross-compiled
+# binaries above are staged before build.sh runs (see this task's own
+# manual step below) -- $ARTIFACTS_DIR is outside the Docker bind mount's
+# reach otherwise, same constraint plan 004 hit with plugind/.
+if [ -d "$ARTIFACTS_DIR/static" ]; then
+    cp -r "$ARTIFACTS_DIR/static" "$ROOT_MNT/usr/local/bin/static"
+else
+    echo "build.sh: WARN $ARTIFACTS_DIR/static missing -- /static/* will 404 on this image" >&2
+fi
 log "Installing pwnghost-plugind (Python sidecar)"
 install -d -m 755 "$ROOT_MNT/opt/pwnghost-plugind"
 cp -r "$WORK_DIR/plugind/pwnghost_plugind" "$ROOT_MNT/opt/pwnghost-plugind/"

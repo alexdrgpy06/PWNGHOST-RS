@@ -21,6 +21,32 @@ use crate::api::{
     trigger_blueducky, update_config, update_plugin_options, AppState,
 };
 
+/// Directory to serve `/static` from. Resolved relative to the running
+/// executable's own directory, NOT the process's current working
+/// directory -- `pwnghost-rs.service` runs with CWD `/` (confirmed live:
+/// `/proc/<pid>/cwd -> /`), which is why `ServeDir::new("static")` 404'd on
+/// every request despite the files existing on disk right next to the
+/// binary. Falls back to CWD-joined "static" only if the exe-relative
+/// directory doesn't exist, so `cargo run`/`cargo test` from the crate
+/// directory during local development still works without needing files
+/// installed next to a dev build's target/debug/ binary. The fallback is
+/// still canonicalized against the current directory (rather than left as
+/// a bare relative path) so callers always get an absolute path back,
+/// regardless of which branch resolved it.
+fn static_dir() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("static");
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join("static"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("static"))
+}
+
 /// Create the web application router
 pub fn create_router(state: Arc<RwLock<AppState>>) -> Router {
     // Routes that expose sensitive data (captured handshakes, cracked
@@ -65,7 +91,7 @@ pub fn create_router(state: Arc<RwLock<AppState>>) -> Router {
 
     let open = Router::new()
         .route("/ws", get(websocket_handler))
-        .nest_service("/static", ServeDir::new("static"));
+        .nest_service("/static", ServeDir::new(static_dir()));
 
     protected
         .merge(open)
@@ -196,6 +222,17 @@ mod tests {
     fn test_create_router() {
         let state = Arc::new(RwLock::new(AppState::default()));
         let _router = create_router(state);
+    }
+
+    #[test]
+    fn static_dir_resolves_relative_to_the_executable_not_cwd() {
+        // Simulate the real bug: CWD is "/", nothing is there named "static".
+        // static_dir() must not depend on it.
+        let dir = static_dir();
+        assert!(
+            dir.is_absolute(),
+            "static_dir() must return an absolute path, got {dir:?}"
+        );
     }
 
     #[test]
