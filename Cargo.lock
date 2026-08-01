@@ -2192,6 +2192,7 @@ dependencies = [
  "radio",
  "rl-agent",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-appender",

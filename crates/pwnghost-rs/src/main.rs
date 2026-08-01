@@ -18,6 +18,7 @@ use ui::web::WebServer;
 
 mod bootcfg;
 mod pwngrid;
+mod sidecar;
 
 /// Minimal `sd_notify(3)` client.
 ///
