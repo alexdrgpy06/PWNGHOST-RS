@@ -553,10 +553,12 @@ impl PluginManager {
     }
 
     /// Read every loaded plugin's current tuning suggestion (see
-    /// [`read_tune_request`]), most-recently-inserted plugin last so a
-    /// later plugin's suggestion for the same field wins if two disagree
-    /// -- matches this codebase's existing "last write wins" convention
-    /// used for the bettercap scan dedupe in `radio::bluetooth::scan_devices`.
+    /// [`read_tune_request`]). `self.plugins` is a `HashMap`, so iteration
+    /// order here is unspecified and effectively randomized per process --
+    /// it has no relationship to plugin load/insertion order. If two
+    /// plugins set conflicting `tune_*` globals in the same epoch, which
+    /// one wins downstream is arbitrary; plugin authors should not rely on
+    /// load order for precedence.
     pub fn tune_requests(&self) -> Vec<(String, TuneRequest)> {
         self.plugins
             .iter()
@@ -623,7 +625,6 @@ mod tests {
 
     #[test]
     fn read_tune_request_returns_none_when_plugin_sets_nothing() {
-        let mgr = PluginManager::new();
         // (constructed empty; a real test loads a trivial Lua plugin string)
         let lua = LuaPlugin::new("t", "function on_epoch() end").unwrap();
         let request = read_tune_request(&lua);
