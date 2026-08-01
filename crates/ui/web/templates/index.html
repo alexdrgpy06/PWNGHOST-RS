@@ -218,6 +218,7 @@
 
   footer { max-width: 1100px; margin: 1.5rem auto 0; color: var(--dim); opacity: 0.7; font-size: 0.7rem; text-align: center; }
 </style>
+<link rel="stylesheet" href="/static/vendor/xterm/xterm.css" />
 </head>
 <body>
   <header>
@@ -230,6 +231,7 @@
     <nav class="tabs" id="tabs">
       <button data-tab="dashboard" class="active">Dashboard</button>
       <button data-tab="stats">Stats</button>
+      <button data-tab="terminal">Terminal</button>
       <button data-tab="config">Config</button>
       <button data-tab="plugins">Plugins</button>
       <button data-tab="cracked">Cracked</button>
@@ -307,6 +309,14 @@
       <p class="note">In-memory only -- resets when the agent restarts (up to the last 1000 epochs).</p>
     </div>
 
+    <!-- ============ TERMINAL ============ -->
+    <div class="tab-panel" id="tab-terminal">
+      <section>
+        <div class="section-head"><h2>Terminal</h2><span class="k">unauthenticated -- see project docs</span></div>
+        <div id="terminal-container" style="height:60vh;"></div>
+      </section>
+    </div>
+
     <!-- ============ CONFIG ============ -->
     <div class="tab-panel" id="tab-config">
       <section>
@@ -377,6 +387,7 @@
 
   <footer>PWNGHOST-RS — live via WebSocket, falls back to polling if disconnected.</footer>
 
+<script src="/static/vendor/xterm/xterm.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const set = (id, v) => { const e = $(id); if (e) e.textContent = (v === null || v === undefined || v === '') ? '—' : v; };
@@ -463,6 +474,7 @@ function showTab(name) {
   if (name === 'plugins' && !loadedTabs.plugins) { loadPlugins(); loadedTabs.plugins = true; }
   if (name === 'cracked' && !loadedTabs.cracked) { loadCracked(); loadedTabs.cracked = true; }
   if (name === 'stats' && !loadedTabs.stats) { loadStats(); loadedTabs.stats = true; }
+  if (name === 'terminal') initTerminal();
 }
 $('tabs').addEventListener('click', (e) => { if (e.target.dataset.tab) showTab(e.target.dataset.tab); });
 
@@ -791,6 +803,26 @@ function renderStats(history) {
   const aps = history.map(e => e.aps_found || 0);
   sparkline('chart-handshakes', hs, Math.max(1, ...hs));
   sparkline('chart-aps', aps, Math.max(1, ...aps));
+}
+
+/* ---------- Terminal ---------- */
+let termInstance = null;
+let termSocket = null;
+function initTerminal() {
+  if (termInstance) return;
+  termInstance = new Terminal({ convertEol: true, fontFamily: 'var(--mono)', theme: { background: '#080b09' } });
+  termInstance.open($('terminal-container'));
+
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  termSocket = new WebSocket(`${proto}//${location.host}/ws/terminal`);
+  termSocket.binaryType = 'arraybuffer';
+  termSocket.onmessage = (ev) => {
+    const data = typeof ev.data === 'string' ? ev.data : new Uint8Array(ev.data);
+    termInstance.write(typeof data === 'string' ? data : new TextDecoder().decode(data));
+  };
+  termInstance.onData((data) => {
+    if (termSocket.readyState === WebSocket.OPEN) termSocket.send(data);
+  });
 }
 
 /* ---------- Fetchers ---------- */
