@@ -45,6 +45,7 @@ async fn handle_terminal(socket: WebSocket) {
         Err(e) => {
             warn!("terminal: failed to clone PTY reader: {}", e);
             let _ = child.kill();
+            let _ = tokio::task::spawn_blocking(move || child.wait()).await;
             return;
         }
     };
@@ -53,6 +54,7 @@ async fn handle_terminal(socket: WebSocket) {
         Err(e) => {
             warn!("terminal: failed to take PTY writer: {}", e);
             let _ = child.kill();
+            let _ = tokio::task::spawn_blocking(move || child.wait()).await;
             return;
         }
     };
