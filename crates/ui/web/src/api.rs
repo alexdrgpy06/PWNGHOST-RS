@@ -134,6 +134,8 @@ pub struct PluginInfo {
     /// `api_key`, pwncrack's `wordlist`) -- exposed so the UI can render and
     /// edit real per-plugin settings instead of only enable/disable.
     pub options: std::collections::HashMap<String, serde_json::Value>,
+    /// The last error this plugin reported, if any -- see AppState.plugin_errors.
+    pub last_error: Option<String>,
 }
 
 /// List every configured plugin, whether it's enabled, and its options.
@@ -150,6 +152,7 @@ pub async fn get_plugins(State(state): State<Arc<RwLock<AppState>>>) -> Json<Vec
             name: name.clone(),
             enabled: cfg.enabled,
             options: cfg.options.clone(),
+            last_error: state.plugin_errors.get(name).cloned(),
         })
         .collect();
     list.sort_by(|a, b| a.name.cmp(&b.name));
@@ -953,5 +956,25 @@ mod tests {
         assert!(!list[0].enabled);
         assert_eq!(list[1].name, "zeta");
         assert!(list[1].enabled);
+    }
+
+    #[tokio::test]
+    async fn get_plugins_includes_last_error_from_state() {
+        let mut state = AppState::default();
+        state.config.plugins.insert(
+            "gpio_buttons".to_string(),
+            config::schema::PluginConfig {
+                enabled: true,
+                options: Default::default(),
+            },
+        );
+        state
+            .plugin_errors
+            .insert("gpio_buttons".to_string(), "I2C1 conflict".to_string());
+        let state = Arc::new(RwLock::new(state));
+
+        let Json(list) = get_plugins(State(state)).await;
+        let entry = list.iter().find(|p| p.name == "gpio_buttons").unwrap();
+        assert_eq!(entry.last_error.as_deref(), Some("I2C1 conflict"));
     }
 }
