@@ -552,6 +552,23 @@ impl PluginManager {
         self.plugins.keys().cloned().collect()
     }
 
+    /// Read the `plugin_last_error` global a plugin may have set on itself.
+    /// Mirrors the `on_webhook`/tune-request global-readback convention already
+    /// used elsewhere in this file, but deliberately STICKY -- never
+    /// auto-cleared before a hook call, since this answers "what's the last
+    /// thing that went wrong with this plugin", not "what did this specific
+    /// call return". A plugin that wants to clear it sets
+    /// `plugin_last_error = nil` itself.
+    pub fn last_error(&self, plugin_name: &str) -> Option<String> {
+        let plugin = self.plugins.get(plugin_name)?;
+        plugin
+            .lua
+            .globals()
+            .get::<Option<String>>("plugin_last_error")
+            .ok()
+            .flatten()
+    }
+
     /// Read every loaded plugin's current tuning suggestion (see
     /// [`read_tune_request`]). `self.plugins` is a `HashMap`, so iteration
     /// order here is unspecified and effectively randomized per process --
@@ -643,5 +660,27 @@ mod tests {
         assert_eq!(request.hop_recon_time, Some(7));
         assert_eq!(request.min_recon_time, Some(3));
         assert_eq!(request.max_recon_time, None);
+    }
+
+    #[test]
+    fn last_error_reads_nothing_when_unset() {
+        let mut mgr = PluginManager::new();
+        let plugin = LuaPlugin::new("t", "function on_ready() end").unwrap();
+        mgr.plugins.insert("t".to_string(), plugin);
+        assert_eq!(mgr.last_error("t"), None);
+    }
+
+    #[test]
+    fn last_error_reads_what_the_plugin_set() {
+        let mut mgr = PluginManager::new();
+        let plugin = LuaPlugin::new("t", "plugin_last_error = 'boom'").unwrap();
+        mgr.plugins.insert("t".to_string(), plugin);
+        assert_eq!(mgr.last_error("t"), Some("boom".to_string()));
+    }
+
+    #[test]
+    fn last_error_returns_none_for_unknown_plugin() {
+        let mgr = PluginManager::new();
+        assert_eq!(mgr.last_error("nope"), None);
     }
 }
