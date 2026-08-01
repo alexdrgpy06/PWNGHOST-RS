@@ -154,10 +154,17 @@ function on_handshake()
   os.remove(out_file)
 
   -- --potfile-disable + our own -o scopes the result to this one
-  -- handshake instead of hashcat's shared global potfile. `timeout` bounds
-  -- a worst-case dictionary run so one slow/large wordlist can't stall the
-  -- epoch loop indefinitely. `systemd-run --scope --collect -p
-  -- MemoryMax=256M` runs hashcat in its OWN cgroup, separate from
+  -- handshake instead of hashcat's shared global potfile. `-p
+  -- RuntimeMaxSec=%d` bounds a worst-case dictionary run so one slow/large
+  -- wordlist can't stall the epoch loop indefinitely -- this is a scope
+  -- property, not a plain `timeout` wrapper, because `timeout` only signals
+  -- the process it directly forks (systemd-run itself), not everything
+  -- running inside the transient scope; if systemd-run exited on timeout
+  -- without tearing down its scope, hashcat could keep running past the
+  -- intended bound. `-p RuntimeMaxSec` makes systemd itself responsible for
+  -- killing the whole scope/cgroup -- hashcat and any children -- at the
+  -- deadline, so there's no propagation gap. `systemd-run --scope --collect
+  -- -p MemoryMax=256M` runs hashcat in its OWN cgroup, separate from
   -- pwnghost-rs.service's MemoryMax=200M -- without this, a large wordlist
   -- risks OOM-killing the entire agent process, not just the cracking job.
   -- `--collect` auto-removes the transient unit once it exits so these
@@ -168,7 +175,7 @@ function on_handshake()
   -- verify on first real flash per this project's own "never claim
   -- hardware-verified without on-device confirmation" convention.
   local cmd = string.format(
-    'timeout %d systemd-run --scope --collect --wait -p MemoryMax=256M -- ' ..
+    'systemd-run --scope --collect --wait -p MemoryMax=256M -p RuntimeMaxSec=%d -- ' ..
     '%s -m 22000 -a 0 %s %s --potfile-disable -o %s --force >/dev/null 2>&1',
     TIMEOUT_SECS, shell_quote(hashcat_bin), shell_quote(handshake_path), shell_quote(wordlist), shell_quote(out_file)
   )
