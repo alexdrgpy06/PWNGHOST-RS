@@ -79,11 +79,6 @@ pub fn create_router(state: Arc<RwLock<AppState>>) -> Router {
         .route("/api/blueducky", get(get_blueducky).post(trigger_blueducky))
         .route("/api/blueducky/scan", get(scan_blueducky_targets))
         .route("/api/reboot", post(reboot_system))
-        // Reverse proxy to the pwnghost-plugind sidecar's own loopback HTTP
-        // listener, so a plugin's page/webhook renders inside this same web
-        // UI. Plain HTTP (unlike `/ws`), so it stays behind the same auth as
-        // the sibling `/api/plugins/*` routes.
-        .route("/plugins/:name/*subpath", any(crate::proxy::proxy_to_sidecar))
         // Live e-ink frame as PNG, polled ~1s by the dashboard -- the same
         // "live view" real pwnagotchi serves at `/ui`.
         .route("/ui", get(get_ui_frame))

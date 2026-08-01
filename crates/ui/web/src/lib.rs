@@ -2,7 +2,6 @@
 
 pub mod api;
 pub mod logstream;
-pub mod proxy;
 pub mod server;
 pub mod terminal;
 pub mod ws;

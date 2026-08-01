@@ -18,7 +18,6 @@ use ui::web::WebServer;
 
 mod bootcfg;
 mod pwngrid;
-mod sidecar;
 
 /// Minimal `sd_notify(3)` client.
 ///
@@ -1104,13 +1103,6 @@ async fn main() -> anyhow::Result<()> {
     // distinction is the whole bug.
     let heartbeat = liveness::Heartbeat::new();
 
-    // Sidecar (community-style Python plugins, see plan 004). Spawned
-    // unconditionally -- if pwnghost-plugind isn't installed or isn't
-    // running, SidecarClient::send_event silently drops events after one
-    // debug log line; nothing here needs to know whether it's up.
-    let sidecar_client =
-        sidecar::SidecarClient::spawn(std::path::PathBuf::from("/run/pwnghost/plugind.sock"));
-
     // Mesh peers, fetched from pwngrid on the epoch tick and cached here so the
     // much faster display tick can render them without re-querying.
     let pwngrid_client = Arc::new(pwngrid::PwngridClient::default());
@@ -1388,16 +1380,6 @@ async fn main() -> anyhow::Result<()> {
                                     warn!("Plugin on_handshake hook failed: {}", e);
                                 }
 
-                                sidecar_client.send_event(
-                                    "on_handshake",
-                                    serde_json::json!({
-                                        "bssid": hs.bssid.to_string(),
-                                        "ssid": hs.ssid.clone().unwrap_or_default(),
-                                        "hashcat_path": hs.hashcat_path.clone(),
-                                        "pcapng_path": hs.pcapng_path.clone(),
-                                    }),
-                                );
-
                                 if let Some(ref state_arc) = web_state {
                                     let ws = state_arc.read().await.ws_manager.clone();
                                     ws.broadcast_handshake(
@@ -1516,14 +1498,6 @@ async fn main() -> anyhow::Result<()> {
                 {
                     warn!("Plugin on_epoch hook failed: {}", e);
                 }
-
-                sidecar_client.send_event(
-                    "on_epoch",
-                    serde_json::json!({
-                        "epoch": agent.total_epochs().saturating_sub(1),
-                        "status": finished_epoch,
-                    }),
-                );
 
                 if let Some(ref state_arc) = web_state {
                     let errors: std::collections::HashMap<String, String> = agent
@@ -1825,7 +1799,6 @@ async fn main() -> anyhow::Result<()> {
                             if let Err(e) = agent.plugins.on_internet_available().await {
                                 warn!("Plugin on_internet_available error: {}", e);
                             }
-                            sidecar_client.send_event("on_internet_available", serde_json::json!({}));
                         }
                         was_online = online;
                     }

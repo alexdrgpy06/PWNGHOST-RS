@@ -16,9 +16,9 @@ tracing = { workspace = true }
 futures = "0.3"
 pwncore = { path = "../../pwncore" }
 config = { path = "../../config" }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 portable-pty = "0.8"
+tempfile = { workspace = true }
+tokio-util = { version = "0.7", features = ["io"] }
 
 [dev-dependencies]
-tempfile = { workspace = true }

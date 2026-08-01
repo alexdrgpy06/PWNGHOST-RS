@@ -63,8 +63,7 @@ async fn handle_terminal(socket: WebSocket) {
 
     // PTY -> WebSocket: portable-pty's reader is a blocking std::io::Read,
     // so it runs on a dedicated blocking thread and forwards bytes through
-    // an mpsc channel to the async side, same "don't block the runtime"
-    // shape used for the sidecar's own socket I/O in plan 004.
+    // an mpsc channel to the async side, keeping this off the tokio runtime.
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     std::thread::spawn(move || {
         use std::io::Read;
