@@ -469,6 +469,16 @@ impl Agent {
             return AgentAction::Hop(self.next_channel());
         }
 
+        // Time-based dwell: even with APs visible, don't camp on one channel
+        // forever. `calc_hop_time` (crates/agent/src/personality.rs) already
+        // implemented this exact "elapsed >= hop_recon_time -> 0 remaining"
+        // logic; it was simply never called from here before this fix, so
+        // hop_recon_time/min_recon_time/max_recon_time -- fully configured,
+        // fully mutable -- had no effect on real behavior.
+        if self.personality.calc_hop_time(epoch) == 0 {
+            return AgentAction::Hop(self.next_channel());
+        }
+
         // `Broken` is the firmware-watchdog escalation state, not just a mood:
         // back off briefly to let an unstable NIC recover (real pwnagotchi
         // likewise stops hammering a wedged radio). Every *other* mood still
@@ -977,6 +987,55 @@ mod tests {
             }
         }
         panic!("Agent never hopped after multiple blind epochs");
+    }
+
+    #[test]
+    fn hops_past_a_live_target_once_hop_recon_time_elapses() {
+        // The dwell check sits BEFORE attack-first on purpose: hop_recon_time
+        // must be able to interrupt an in-progress attack opportunity, not
+        // just govern idle hopping (confirmed as the intended behavior, not
+        // a bug -- this is what distinguishes the new check from the
+        // pre-existing unconditional "hop when nothing to attack" tail).
+        let mut agent = Agent::default();
+        agent.start();
+        let bssid: MacAddr = "aa:bb:cc:dd:ee:ff".parse().unwrap();
+        let ap = AccessPoint::new(bssid, 1, -50, pwncore::EncryptionType::Wpa2, "test".into());
+        agent.aps = vec![ap];
+        // `calc_hop_time` short-circuits to `base / 2` when `epoch.aps_found
+        // == 0` (a separate "blind-ish" branch, unrelated to dwell timing) --
+        // set it to reflect that a target was actually seen this epoch so the
+        // real elapsed-vs-hop_recon_time branch is what gets exercised.
+        agent.epoch_tracker.current.aps_found = 1;
+        agent.personality.config_mut().hop_recon_time = 5;
+        agent.epoch_tracker.current.started_at = chrono::Utc::now() - chrono::Duration::seconds(6);
+
+        let action = agent.select_action_heuristic();
+        assert!(
+            matches!(action, AgentAction::Hop(_)),
+            "expected the dwell timer to override an available target, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn attacks_a_live_target_before_hop_recon_time_elapses() {
+        // The negative case: with a real attackable target present and the
+        // dwell timer NOT yet elapsed, the agent must still attack rather
+        // than hop -- proving the new check doesn't fire early and doesn't
+        // block the pre-existing attack-first path.
+        let mut agent = Agent::default();
+        agent.start();
+        let bssid: MacAddr = "aa:bb:cc:dd:ee:ff".parse().unwrap();
+        let ap = AccessPoint::new(bssid, 1, -50, pwncore::EncryptionType::Wpa2, "test".into());
+        agent.aps = vec![ap];
+        agent.epoch_tracker.current.aps_found = 1;
+        agent.personality.config_mut().hop_recon_time = 30;
+        agent.epoch_tracker.current.started_at = chrono::Utc::now();
+
+        let action = agent.select_action_heuristic();
+        assert!(
+            matches!(action, AgentAction::Associate(_) | AgentAction::Deauth(_)),
+            "expected an attack while dwell time hasn't elapsed, got {action:?}"
+        );
     }
 
     #[test]
