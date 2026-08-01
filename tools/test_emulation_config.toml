@@ -1,0 +1,28 @@
+
+[main]
+name = "pwnghost-emu"
+lang = "en"
+iface = "wlan0mon"
+whitelist = []
+
+[main.log]
+path = "tools/pwnghost-emu.log"
+path_debug = "tools/pwnghost-emu-debug.log"
+
+[personality]
+deauth = true
+associate = true
+min_recon_time = 2
+max_recon_time = 5
+hop_recon_time = 2
+throttle = 1
+
+[ui.display]
+enabled = true
+display_type = "dummy"
+rotation = 0
+
+[ui.web]
+enabled = true
+address = "127.0.0.1"
+port = 8080

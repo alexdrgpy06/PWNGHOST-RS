@@ -441,7 +441,8 @@ impl DisplayDriver {
         //    refresh a true differential broke refresh on real hardware, so we
         //    use a periodic full refresh instead.
         self.partials_since_full = self.partials_since_full.saturating_add(1);
-        let periodic_full = FULL_REFRESH_EVERY > 0 && self.partials_since_full >= FULL_REFRESH_EVERY;
+        let periodic_full =
+            FULL_REFRESH_EVERY > 0 && self.partials_since_full >= FULL_REFRESH_EVERY;
         let force_full = !partial || !self.has_refreshed_once || periodic_full;
         let effective_partial = partial && !force_full;
         self.has_refreshed_once = true;
@@ -690,7 +691,10 @@ mod tests {
         let mut buf = original.clone();
         invert_packed(&mut buf);
         invert_packed(&mut buf);
-        assert_eq!(buf, original, "inverting twice must return the original frame");
+        assert_eq!(
+            buf, original,
+            "inverting twice must return the original frame"
+        );
     }
 
     #[test]

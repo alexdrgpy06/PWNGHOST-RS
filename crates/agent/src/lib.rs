@@ -51,6 +51,17 @@ pub struct Agent {
     peers: Vec<CorePeer>,
     current_channel: u8,
 
+    /// The channels this agent is allowed to hop across, already in hop order.
+    ///
+    /// Was a hardcoded `[1,6,11,2,7,3,8,4,9,5,10,12,13]`, which is wrong
+    /// anywhere channels 12/13 are not permitted: a real `REGDOMAIN=US` card
+    /// logged 195 `wifi error while hopping to channel 12: kernel reports:
+    /// Channel is disabled` in a single short run, each one wasting a full
+    /// `hop_recon_time` on a channel that could never work. Populated from the
+    /// adapter's actual capabilities at startup via [`Agent::set_channels`];
+    /// the hardcoded list remains only as the fallback ordering.
+    channels: Vec<u8>,
+
     /// SSIDs and/or MAC addresses (real pwnagotchi's `main.whitelist` mixes
     /// both) that `find_target` must never select as a deauth/associate
     /// target. Set once from `config.main.whitelist` after construction --
@@ -116,6 +127,7 @@ impl Agent {
             aps: Vec::new(),
             peers: Vec::new(),
             current_channel: 1,
+            channels: Self::DEFAULT_CHANNEL_ORDER.to_vec(),
             whitelist: Vec::new(),
             interaction_history: HashMap::new(),
             last_deauth_map: RefCell::new(HashMap::new()),
@@ -195,10 +207,7 @@ impl Agent {
             // closest/most-relevant peer; AP name is the SSID of the
             // first visible access point.
             let peer_name = self.peers.first().map(|p| p.name.as_str());
-            let ap_name = self
-                .aps
-                .first()
-                .and_then(|ap| ap.ssid.as_deref());
+            let ap_name = self.aps.first().and_then(|ap| ap.ssid.as_deref());
             self.current_phrase = new_mood.voice_line_with_context(peer_name, ap_name, None);
         }
         self.current_mood = new_mood;
@@ -215,7 +224,9 @@ impl Agent {
             AgentAction::Deauth(bssid) => {
                 if let Ok(mac) = bssid.parse::<MacAddr>() {
                     self.record_interaction(mac);
-                    self.last_deauth_map.borrow_mut().insert(mac, Instant::now());
+                    self.last_deauth_map
+                        .borrow_mut()
+                        .insert(mac, Instant::now());
                 }
                 self.epoch_tracker.current.track_deauth();
                 self.epoch_tracker.current.did_deauth = true;
@@ -380,7 +391,13 @@ impl Agent {
         let p = self.personality.config();
 
         match guard.select_action(&features) {
-            rl_agent::RlAction::HopChannel(ch) => Some(AgentAction::Hop(ch.clamp(1, 13))),
+            // Clamping to 1..=13 was not enough: the RL action space covers all
+            // 13 channels, but the adapter's regulatory domain may forbid some
+            // of them, and a hop the kernel rejects wastes the whole recon
+            // slot. Snap to the nearest channel we're actually allowed to use.
+            rl_agent::RlAction::HopChannel(ch) => {
+                Some(AgentAction::Hop(self.nearest_allowed_channel(ch)))
+            }
             rl_agent::RlAction::Deauth if p.deauth => self
                 .find_target(true)
                 .map(|t| AgentAction::Deauth(t.bssid.to_string())),
@@ -426,7 +443,11 @@ impl Agent {
     }
 
     /// Check whether a rate-limited action for a target BSSID is still on cooldown.
-    fn is_bssid_throttled(bssid: MacAddr, map: &RefCell<HashMap<MacAddr, Instant>>, throttle: u32) -> bool {
+    fn is_bssid_throttled(
+        bssid: MacAddr,
+        map: &RefCell<HashMap<MacAddr, Instant>>,
+        throttle: u32,
+    ) -> bool {
         match map.borrow().get(&bssid) {
             None => false,
             Some(t) => t.elapsed().as_secs() < throttle as u64,
@@ -445,7 +466,7 @@ impl Agent {
 
         // Blind epochs: no APs seen for a couple of epochs, hop to find signal.
         if epoch.blind_epochs >= 2 {
-            return AgentAction::Hop(Self::next_channel(self.current_channel));
+            return AgentAction::Hop(self.next_channel());
         }
 
         // `Broken` is the firmware-watchdog escalation state, not just a mood:
@@ -487,7 +508,7 @@ impl Agent {
         // full `epoch_duration`-second dwell, so hopping here gives a proper
         // round-robin channel sweep (~epoch_duration per channel), which is
         // also what surfaces new APs/clients on every channel for targeting.
-        AgentAction::Hop(Self::next_channel(self.current_channel))
+        AgentAction::Hop(self.next_channel())
     }
 
     /// Find best target AP on current channel. `requires_clients` gates
@@ -596,10 +617,67 @@ impl Agent {
         true
     }
 
-    fn next_channel(current: u8) -> u8 {
-        let channels = [1u8, 6, 11, 2, 7, 3, 8, 4, 9, 5, 10, 12, 13];
-        let pos = channels.iter().position(|&c| c == current).unwrap_or(0);
-        channels[(pos + 1) % channels.len()]
+    /// Canonical hop order: the three non-overlapping channels first, then the
+    /// rest. Used verbatim when nothing narrows it, and as the ordering
+    /// template that [`Agent::set_channels`] filters.
+    pub const DEFAULT_CHANNEL_ORDER: [u8; 13] = [1, 6, 11, 2, 7, 3, 8, 4, 9, 5, 10, 12, 13];
+
+    /// Restrict hopping to `allowed` (typically the adapter's supported,
+    /// non-disabled channels; see the `channels` field docs for the 195-failed-
+    /// hops bug this fixes). Entries are reordered into
+    /// [`Self::DEFAULT_CHANNEL_ORDER`] so hop behavior is unchanged wherever
+    /// the full set is legal, and any channel outside that order is appended
+    /// rather than dropped. An empty or fully-unusable `allowed` is ignored:
+    /// hopping nowhere is worse than hopping imperfectly.
+    pub fn set_channels(&mut self, allowed: &[u8]) {
+        let mut ordered: Vec<u8> = Self::DEFAULT_CHANNEL_ORDER
+            .iter()
+            .copied()
+            .filter(|c| allowed.contains(c))
+            .collect();
+        for &c in allowed {
+            if !ordered.contains(&c) {
+                ordered.push(c);
+            }
+        }
+        if ordered.is_empty() {
+            return;
+        }
+        if !ordered.contains(&self.current_channel) {
+            self.current_channel = ordered[0];
+        }
+        self.channels = ordered;
+    }
+
+    /// The channels currently in the hop rotation.
+    pub fn channels(&self) -> &[u8] {
+        &self.channels
+    }
+
+    /// `wanted` if it's in the hop rotation, otherwise the closest channel that
+    /// is (ties go to the lower channel). Falls back to `wanted` only when the
+    /// rotation is somehow empty.
+    fn nearest_allowed_channel(&self, wanted: u8) -> u8 {
+        if self.channels.contains(&wanted) {
+            return wanted;
+        }
+        self.channels
+            .iter()
+            .copied()
+            .min_by_key(|&c| (c.abs_diff(wanted), c))
+            .unwrap_or(wanted)
+    }
+
+    fn next_channel(&self) -> u8 {
+        if self.channels.is_empty() {
+            return self.current_channel;
+        }
+        let pos = self
+            .channels
+            .iter()
+            .position(|&c| c == self.current_channel)
+            .unwrap_or(0);
+        self.channels[(pos + 1) % self.channels.len()]
     }
 
     /// Get current mood
@@ -770,6 +848,81 @@ mod tests {
         assert_eq!(agent.total_epochs(), 0);
     }
 
+    /// The regression this guards: on a `REGDOMAIN=US` adapter the hop set must
+    /// not contain 12 or 13, which the kernel refuses ("Channel is disabled")
+    /// and which cost 195 wasted recon slots in one short run on hardware.
+    #[test]
+    fn set_channels_excludes_regulatory_disabled_channels() {
+        let mut agent = Agent::default();
+        assert!(agent.channels().contains(&12), "default spans 1-13");
+
+        let us = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        agent.set_channels(&us);
+
+        assert!(!agent.channels().contains(&12));
+        assert!(!agent.channels().contains(&13));
+        // Preference order is preserved, not just sorted order.
+        assert_eq!(agent.channels(), &[1, 6, 11, 2, 7, 3, 8, 4, 9, 5, 10]);
+
+        // Hopping must stay inside the allowed set, and must wrap.
+        let mut seen = Vec::new();
+        for _ in 0..11 {
+            let next = agent.next_channel();
+            agent.set_channel(next);
+            seen.push(next);
+        }
+        assert!(
+            seen.iter().all(|c| us.contains(c)),
+            "hopped outside the permitted set: {seen:?}"
+        );
+        assert_eq!(seen.len(), 11);
+    }
+
+    #[test]
+    fn set_channels_ignores_an_empty_or_unusable_set() {
+        let mut agent = Agent::default();
+        let before = agent.channels().to_vec();
+        // Hopping nowhere is worse than hopping imperfectly.
+        agent.set_channels(&[]);
+        assert_eq!(agent.channels(), before.as_slice());
+    }
+
+    #[test]
+    fn set_channels_moves_off_a_now_forbidden_current_channel() {
+        let mut agent = Agent::default();
+        agent.set_channel(13);
+        assert_eq!(agent.current_channel, 13);
+        agent.set_channels(&[1, 6, 11]);
+        assert_eq!(
+            agent.current_channel, 1,
+            "must leave a channel that is no longer permitted"
+        );
+    }
+
+    #[test]
+    fn nearest_allowed_channel_snaps_into_the_permitted_set() {
+        let mut agent = Agent::default();
+        agent.set_channels(&[1, 6, 11]);
+        assert_eq!(agent.nearest_allowed_channel(6), 6, "already allowed");
+        assert_eq!(agent.nearest_allowed_channel(13), 11);
+        assert_eq!(agent.nearest_allowed_channel(2), 1);
+        assert_eq!(agent.nearest_allowed_channel(4), 6, "4 is nearer 6 than 1");
+
+        // Genuine tie resolves to the lower channel.
+        let mut agent = Agent::default();
+        agent.set_channels(&[2, 6]);
+        assert_eq!(agent.nearest_allowed_channel(4), 2);
+    }
+
+    /// Channels outside the built-in 1-13 ordering (e.g. 14 in JP) must be kept
+    /// rather than silently dropped by the ordering filter.
+    #[test]
+    fn set_channels_appends_channels_outside_the_default_order() {
+        let mut agent = Agent::default();
+        agent.set_channels(&[1, 6, 11, 14]);
+        assert_eq!(agent.channels(), &[1, 6, 11, 14]);
+    }
+
     #[test]
     fn test_agent_start_stop() {
         let mut agent = Agent::default();
@@ -794,10 +947,10 @@ mod tests {
     fn test_agent_channel_cycling() {
         let mut agent = Agent::default();
         agent.set_channel(1);
-        let next = Agent::next_channel(1);
-        assert_eq!(next, 6);
-        let next = Agent::next_channel(13);
-        assert_eq!(next, 1);
+        assert_eq!(agent.next_channel(), 6);
+        // Last entry of the default order wraps back to the first.
+        agent.set_channel(13);
+        assert_eq!(agent.next_channel(), 1);
     }
 
     #[test]
@@ -1033,7 +1186,13 @@ mod tests {
         agent.personality.config_mut().deauth = true;
 
         let bssid: MacAddr = "aa:bb:cc:dd:ee:ff".parse().unwrap();
-        let mut ap = AccessPoint::new(bssid, 1, -50, pwncore::EncryptionType::Wpa2, "Target".into());
+        let mut ap = AccessPoint::new(
+            bssid,
+            1,
+            -50,
+            pwncore::EncryptionType::Wpa2,
+            "Target".into(),
+        );
         let sta_mac: MacAddr = "11:22:33:44:55:66".parse().unwrap();
         ap.add_client(pwncore::Station::new(sta_mac, "Target".into(), -50, 1));
         agent.aps = vec![ap];
@@ -1050,7 +1209,13 @@ mod tests {
     fn test_action_voice_line_interpolation() {
         let mut agent = Agent::default();
         let bssid_mac: MacAddr = "11:22:33:44:55:66".parse().unwrap();
-        let ap = AccessPoint::new(bssid_mac, 1, -50, pwncore::EncryptionType::Wpa2, "TargetNetwork".into());
+        let ap = AccessPoint::new(
+            bssid_mac,
+            1,
+            -50,
+            pwncore::EncryptionType::Wpa2,
+            "TargetNetwork".into(),
+        );
         agent.aps = vec![ap];
         agent.personality.config_mut().deauth = true;
 

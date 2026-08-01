@@ -205,7 +205,10 @@ impl Policy for BanditPolicy {
             // forever without ever attempting a single capture -- directly
             // undermining "getting proper pwning," not just a minor skew.
             let idx = rng.gen_range(0..self.action_dim);
-            if matches!(RlAction::from_index(idx, self.action_dim), RlAction::HopChannel(_)) {
+            if matches!(
+                RlAction::from_index(idx, self.action_dim),
+                RlAction::HopChannel(_)
+            ) {
                 // Explored into the "hop" family: still prefer channels
                 // with observed AP activity when guessing blind, but keep
                 // every channel at a nonzero floor weight so one that's

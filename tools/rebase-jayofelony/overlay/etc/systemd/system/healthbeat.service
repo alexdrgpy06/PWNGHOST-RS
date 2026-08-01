@@ -1,0 +1,8 @@
+[Unit]
+Description=Diagnostic runtime health breadcrumb (boot partition, survives hard crash)
+DefaultDependencies=no
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/healthbeat.sh

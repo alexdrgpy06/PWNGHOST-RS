@@ -424,6 +424,25 @@ pub struct PersonalityConfig {
 
     #[serde(default = "default_hop_recon")]
     pub hop_recon_time: u64,
+
+    /// 2.4 GHz channels the agent is allowed to hop across. **Empty (the
+    /// default) means "ask the adapter"** -- the supported, non-disabled
+    /// channels are detected once at startup and used as-is.
+    ///
+    /// This exists because the hop set used to be hardcoded 1-13, and a real
+    /// flashed card (`REGDOMAIN=US`, where 12/13 are not permitted) logged 195
+    /// failed hops in one short run:
+    /// `wifi error while hopping to channel 12: kernel reports: Channel is
+    /// disabled`. Every one of those burned a full `hop_recon_time` on a
+    /// channel the kernel would never allow, which is straightforwardly less
+    /// pwning per minute. Upstream pwnagotchi never hardcodes a range -- it
+    /// hops what the interface reports -- and this restores that behavior.
+    ///
+    /// Set explicitly only to *narrow* the set further; entries the adapter
+    /// rejects are dropped either way, so this can't be used to transmit on a
+    /// channel the regulatory domain forbids.
+    #[serde(default)]
+    pub channels: Vec<u8>,
     /// pwnagotchi's `max_misses_for_recon` (default 5): after this many epochs
     /// of seeing APs but failing to engage, the agent goes lonely (angry at 2x).
     #[serde(default = "default_max_misses")]
@@ -552,6 +571,8 @@ impl Default for PersonalityConfig {
             min_recon_time: default_min_recon(),
             max_recon_time: default_max_recon(),
             hop_recon_time: default_hop_recon(),
+            // Empty = detect from the adapter at startup (see field docs).
+            channels: Vec::new(),
             max_misses_for_recon: default_max_misses(),
             // Real pwnagotchi's core behavior: actively deauth discovered
             // APs to force handshakes. When enabled, the agent issues

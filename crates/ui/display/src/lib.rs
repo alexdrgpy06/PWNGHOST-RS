@@ -201,8 +201,14 @@ mod tests {
     fn test_face_for_mood() {
         // face() picks randomly among a mood's real variants -- check
         // membership, not a single fixed value.
-        assert!(Mood::Happy.face_variants().contains(&face_for_mood(Mood::Happy)));
-        assert!(Mood::Sleep.face_variants().contains(&face_for_mood(Mood::Sleep)));
-        assert!(Mood::Angry.face_variants().contains(&face_for_mood(Mood::Angry)));
+        assert!(Mood::Happy
+            .face_variants()
+            .contains(&face_for_mood(Mood::Happy)));
+        assert!(Mood::Sleep
+            .face_variants()
+            .contains(&face_for_mood(Mood::Sleep)));
+        assert!(Mood::Angry
+            .face_variants()
+            .contains(&face_for_mood(Mood::Angry)));
     }
 }

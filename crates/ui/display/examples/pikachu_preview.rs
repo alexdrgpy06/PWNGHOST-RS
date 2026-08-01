@@ -22,16 +22,36 @@ fn main() {
     println!("image dir = {img_dir}");
 
     for mood in [
-        Mood::LookR, Mood::Cool, Mood::Happy, Mood::Excited, Mood::Sad,
-        Mood::Angry, Mood::Sleep, Mood::Intense,
+        Mood::LookR,
+        Mood::Cool,
+        Mood::Happy,
+        Mood::Excited,
+        Mood::Sad,
+        Mood::Angry,
+        Mood::Sleep,
+        Mood::Intense,
     ] {
         let name = mood.face_image_name();
         let mut buf = vec![0u8; (w as usize * h as usize).div_ceil(8)];
         engine
             .draw_pwnagotchi_frame(
-                &mut buf, w, h, 6, 20, "00:22:36", "pwnghost",
-                "Looking around ...", "(text fallback)", Some(name),
-                0, 0, 3, 720, "AUTO", None, Some("CPU 0.42  MEM 34%  TMP 47C"),
+                &mut buf,
+                w,
+                h,
+                6,
+                20,
+                "00:22:36",
+                "pwnghost",
+                "Looking around ...",
+                "(text fallback)",
+                Some(name),
+                0,
+                0,
+                3,
+                720,
+                "AUTO",
+                None,
+                Some("CPU 0.42  MEM 34%  TMP 47C"),
             )
             .unwrap();
         let (ow, oh) = (w * SCALE, h * SCALE);

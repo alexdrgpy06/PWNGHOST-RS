@@ -86,20 +86,42 @@ echo "python in rootfs:"; chroot "$ROOT_MNT" /usr/bin/qemu-arm-static /usr/bin/p
 say "4. configure pwnagotchi: bettercap -> mock, keep-pwnagotchi tweaks"
 CFG="$ROOT_MNT/etc/pwnagotchi/config.toml"
 mkdir -p "$(dirname "$CFG")"
-cat >> "$CFG" <<TOML
-
-# --- Phase 0 spike overrides ---
+# OVERWRITE, not append. pwnagotchi's loader merges defaults.toml (shipped,
+# already defines [main]/[bettercap]/[ui.web]/etc, confirmed by reading
+# pwnagotchi/pwnagotchi/defaults.toml in this repo's vendored checkout) with
+# /etc/pwnagotchi/config.toml as the user-override layer. Appending dotted-key
+# lines onto whatever the base image's OWN config.toml already contains
+# collided with keys it already defines under the same [table] headers --
+# confirmed on the first spike run: "Duplicate keys! (line 18 column 1 char
+# 505)", which aborted config load before the agent ever started. A single
+# self-contained file has no duplicates by construction.
+if [ -f "$CFG" ]; then
+    cp "$CFG" "$CFG.orig"
+    echo "backed up original config to $CFG.orig"
+fi
+cat > "$CFG" <<TOML
+# Phase 0 spike config -- overwritten, see run_spike.sh for why.
 main.iface = "wlan0mon"
-bettercap.hostname = "127.0.0.1"
-bettercap.port = $MOCK_PORT
-ui.web.enabled = true
-ui.web.address = "0.0.0.0"
-ui.web.port = $PWN_WEB
-main.plugins.grid.enabled = false
-main.plugins.auto_update.enabled = false
-personality.ai.enabled = false
+
+[bettercap]
+hostname = "127.0.0.1"
+port = $MOCK_PORT
+
+[ui.web]
+enabled = true
+address = "0.0.0.0"
+port = $PWN_WEB
+
+[main.plugins.grid]
+enabled = false
+
+[main.plugins.auto_update]
+enabled = false
+
+[personality.ai]
+enabled = false
 TOML
-echo "appended spike overrides to $CFG"
+echo "wrote self-contained spike config to $CFG"
 
 say "5. start mock bettercap on :$MOCK_PORT (shared net ns with chroot)"
 python3 "$PARITY/mock_bettercap_full.py" --port "$MOCK_PORT" >$WORK/mock.log 2>&1 &

@@ -295,12 +295,7 @@ impl PluginManager {
     /// Invoke the `on_deauthentication` hook of every loaded plugin.
     /// Sets `deauth_bssid`, `deauth_ssid`, and `deauth_sta` Lua globals.
     /// Matches real pwnagotchi's plugin hook of the same name.
-    pub async fn on_deauthentication(
-        &self,
-        bssid: &str,
-        ssid: &str,
-        sta: &str,
-    ) -> Result<()> {
+    pub async fn on_deauthentication(&self, bssid: &str, ssid: &str, sta: &str) -> Result<()> {
         for (name, plugin) in &self.plugins {
             let globals = plugin.lua.globals();
             if let Err(e) = globals
@@ -541,7 +536,10 @@ impl PluginManager {
             return (500, format!("Failed to set webhook globals: {}", e));
         }
         if let Err(e) = plugin.execute("on_webhook") {
-            return (500, format!("Plugin {} on_webhook error: {}", plugin_name, e));
+            return (
+                500,
+                format!("Plugin {} on_webhook error: {}", plugin_name, e),
+            );
         }
         let status = globals.get::<u16>("webhook_status").unwrap_or(200);
         let response = globals

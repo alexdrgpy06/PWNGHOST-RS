@@ -17,14 +17,18 @@ async fn test_agent_integration_state_machine_flow() {
         -60,
         pwncore::EncryptionType::Wpa2,
         "Vendor".to_string(),
-    ).with_ssid("TestSSID".to_string());
+    )
+    .with_ssid("TestSSID".to_string());
     agent.update_aps(vec![ap]);
     assert_eq!(agent.aps_count(), 1);
 
     // Execute tick
     let (_face, action) = agent.tick();
     match action {
-        AgentAction::Associate(_) | AgentAction::Deauth(_) | AgentAction::Hop(_) | AgentAction::Stay => {
+        AgentAction::Associate(_)
+        | AgentAction::Deauth(_)
+        | AgentAction::Hop(_)
+        | AgentAction::Stay => {
             // Valid action dispatched
         }
         _ => panic!("Unexpected action on active AP"),
@@ -35,10 +39,12 @@ async fn test_agent_integration_state_machine_flow() {
 async fn test_recovery_manager_roundtrip() {
     let mut recovery = agent::recovery::RecoveryManager::new("/tmp/pwnghost_test_rec.json", 300);
     let mut agent = Agent::default();
-    
+
     // Simulate progression
     agent.personality.update_on_association();
-    agent.personality.update_on_handshake([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    agent
+        .personality
+        .update_on_handshake([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
 
     recovery.update_from_agent(&agent);
     let result = recovery.save().await;
@@ -49,7 +55,10 @@ async fn test_recovery_manager_roundtrip() {
     assert!(load_result.is_ok());
 
     recovery.apply_to_agent(&mut new_agent);
-    assert_eq!(new_agent.personality.stats().handshakes, agent.personality.stats().handshakes);
+    assert_eq!(
+        new_agent.personality.stats().handshakes,
+        agent.personality.stats().handshakes
+    );
 }
 
 #[tokio::test]
@@ -64,7 +73,8 @@ async fn test_per_bssid_multi_target_selection() {
         -50,
         pwncore::EncryptionType::Wpa2,
         "Vendor1".to_string(),
-    ).with_ssid("AP1".to_string());
+    )
+    .with_ssid("AP1".to_string());
 
     let ap2 = pwncore::AccessPoint::new(
         "aa:bb:cc:dd:ee:ff".parse().unwrap(),
@@ -72,7 +82,8 @@ async fn test_per_bssid_multi_target_selection() {
         -55,
         pwncore::EncryptionType::Wpa2,
         "Vendor2".to_string(),
-    ).with_ssid("AP2".to_string());
+    )
+    .with_ssid("AP2".to_string());
 
     agent.update_aps(vec![ap1, ap2]);
 
@@ -94,4 +105,3 @@ async fn test_per_bssid_multi_target_selection() {
         other => panic!("Expected target action on AP2, got {:?}", other),
     }
 }
-

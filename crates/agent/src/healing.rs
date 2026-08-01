@@ -173,7 +173,9 @@ impl Healer {
             HealingLayer::FwWatchdog | HealingLayer::CrashLoop => {
                 self.crashes_in_window(Instant::now()) >= self.config.crash_threshold
             }
-            HealingLayer::CaptureBackoff | HealingLayer::InterfaceRebuild | HealingLayer::GiveUp => true,
+            HealingLayer::CaptureBackoff
+            | HealingLayer::InterfaceRebuild
+            | HealingLayer::GiveUp => true,
             HealingLayer::UsbLifeline => false,
         }
     }

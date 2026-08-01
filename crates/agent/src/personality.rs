@@ -344,7 +344,6 @@ impl Personality {
         base - elapsed
     }
 
-
     /// Stats for display
     pub fn stats(&self) -> PersonalityStats {
         PersonalityStats {
@@ -517,7 +516,9 @@ mod tests {
         // 1:1 table) was removed.
         assert!(Mood::Sleep.voice_lines().contains(&"Zzz"));
         for _ in 0..20 {
-            assert!(Mood::Happy.voice_lines().contains(&Mood::Happy.voice_line()));
+            assert!(Mood::Happy
+                .voice_lines()
+                .contains(&Mood::Happy.voice_line()));
         }
     }
 }

@@ -24,3 +24,33 @@ tools/rebase-jayofelony/.build.lock
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Cross-compile build cache (1.4GB). Same role as /target above -- produced by
+# the rebase-jayofelony cross container with CARGO_TARGET_DIR=/target, and kept
+# on disk deliberately so rebuilds are incremental rather than cold.
+tools/rebase-jayofelony/target-cross/
+
+# Repo-root copy of the cross-compiled binaries. Collateral of the cross build;
+# build.sh reads tools/rebase-jayofelony/artifacts/ (already ignored above).
+/artifacts/
+
+# Upstream pwnagotchi reference checkout. This is its own git repo, so adding
+# it would record a broken embedded-repo gitlink, not a usable submodule.
+/pwnagotchi/
+
+# Agent/session scratch and one-off debug dumps.
+.agent/
+.agents/
+opencode-debug-*/
+
+# Generated side-by-side comparison output and local run logs.
+/comparison.html
+/comparison-detailed.html
+tools/rebase-jayofelony/side_by_side_comparison.png
+tools/*.log
+
+# Local runtime scratch produced by test/emulation runs.
+/var/
+tools/test_cracked/
+tools/test_staging/
+tools/test_wpa_sec.potfile

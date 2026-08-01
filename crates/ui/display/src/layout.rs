@@ -278,9 +278,13 @@ impl LayoutEngine {
         //    pwned count, ...) sits below the face. Requested layout.
         //  * Text mode: faithful pwnagotchi layout -- status top-right, kaomoji
         //    face centered.
-        let png_name = if self.config.face_png { face_image } else { None };
-        let png_dims = png_name
-            .and_then(|n| png_faces::face_dimensions(&self.config.face_image_dir, n));
+        let png_name = if self.config.face_png {
+            face_image
+        } else {
+            None
+        };
+        let png_dims =
+            png_name.and_then(|n| png_faces::face_dimensions(&self.config.face_image_dir, n));
 
         if let (Some(name), Some((fw, fh))) = (png_name, png_dims) {
             // Bottom band (just above line2) holds a single row: an XP progress
@@ -335,7 +339,14 @@ impl LayoutEngine {
                 // Single line to the right of the XP bar (newlines flattened to
                 // spaces so a multi-line info string still fits one row).
                 let flat = info.replace('\n', "  ");
-                draw_ttf_line(&mut fb, &flat, 2 + bar_w + 6, band_y, UI_TEXT_PX, TtfStyle::Bold);
+                draw_ttf_line(
+                    &mut fb,
+                    &flat,
+                    2 + bar_w + 6,
+                    band_y,
+                    UI_TEXT_PX,
+                    TtfStyle::Bold,
+                );
             }
         } else {
             // Text mode: status top-right, kaomoji face centered (35pt).
@@ -503,13 +514,7 @@ fn draw_line(
 /// `FONT_6X10`, whose glyphs are exactly 6px wide, so the value's x
 /// position can be computed directly from the label's length instead of
 /// needing a text-measurement API.
-fn draw_labeled_value_ttf(
-    fb: &mut FrameBuffer<'_>,
-    label: &str,
-    value: &str,
-    x: i32,
-    y: i32,
-) {
+fn draw_labeled_value_ttf(fb: &mut FrameBuffer<'_>, label: &str, value: &str, x: i32, y: i32) {
     // Both parts bold: our unhinted rasterizer drops the ~1px stems of Regular
     // glyphs at this size, so bold (thicker stems that survive thresholding)
     // reads far more clearly on the panel.
@@ -517,31 +522,10 @@ fn draw_labeled_value_ttf(
     draw_ttf_line(fb, value, x + label_w, y, UI_TEXT_PX, TtfStyle::Bold);
 }
 
-fn draw_labeled_value(
-    fb: &mut FrameBuffer<'_>,
-    label: &str,
-    value: &str,
-    style: &MonoTextStyle<'_, BinaryColor>,
-    x: i32,
-    y: i32,
-) -> Result<()> {
-    draw_line(fb, label, style, x, y)?;
-    let value_x = x + label.chars().count() as i32 * 6 + 4;
-    draw_line(fb, value, style, value_x, y)
-}
-
 /// Draw an XP progress bar: a `LvN` label, an outlined track, and a filled
 /// portion proportional to `frac` (0..=1, progress within the current level).
 /// Used at the bottom band of the image-face (pwnachu) layout.
-fn draw_xp_bar(
-    fb: &mut FrameBuffer<'_>,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    level: u32,
-    frac: f32,
-) {
+fn draw_xp_bar(fb: &mut FrameBuffer<'_>, x: i32, y: i32, w: i32, h: i32, level: u32, frac: f32) {
     // "LvN " label, then the track starts after it.
     let label = format!("Lv{level}");
     let label_w = draw_ttf_line(fb, &label, x, y, UI_TEXT_PX, TtfStyle::Bold);
@@ -893,7 +877,8 @@ mod tests {
         };
         let expected = fonts::GLYPH_CELL_W as i32 * scale * 2; // two fallback cells
         assert_eq!(
-            advanced, expected,
+            advanced,
+            expected,
             "pen advanced {advanced}px for two Unifont fallback glyphs, expected \
              {expected}px (2 * {}px cell) -- a shorter advance means the second \
              glyph overlaps the first",

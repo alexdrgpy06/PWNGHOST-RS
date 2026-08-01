@@ -13,10 +13,18 @@ fn main() {
     let frames = [
         ("( \u{2686}_\u{2686})", "Looking around ...", "gaze_r.png"), // LookR
         ("(\u{2609}_\u{2609} )", "Looking around ...", "gaze_l.png"), // LookL
-        ("(\u{25d5}\u{203f}\u{203f}\u{25d5})", "This is working!", "happy.png"), // Awake/happy
-        ("(\u{00b0}\u{25c3}\u{25c3}\u{00b0})", "Deauthenticating Net...", "intense.png"), // Intense
+        (
+            "(\u{25d5}\u{203f}\u{203f}\u{25d5})",
+            "This is working!",
+            "happy.png",
+        ), // Awake/happy
+        (
+            "(\u{00b0}\u{25c3}\u{25c3}\u{00b0})",
+            "Deauthenticating Net...",
+            "intense.png",
+        ), // Intense
         ("(\u{2310}\u{25a0}_\u{25a0})", "Associating...", "cool.png"), // Cool (glasses)
-        ("(\u{628}__\u{628})", "Where's everybody?", "lonely.png"), // Lonely (arabic beh)
+        ("(\u{628}__\u{628})", "Where's everybody?", "lonely.png"),   // Lonely (arabic beh)
     ];
     for (face, status, name) in frames {
         for b in buf.iter_mut() {
@@ -24,8 +32,8 @@ fn main() {
         }
         engine
             .draw_pwnagotchi_frame(
-                &mut buf, w, h, 6, 20, "00:22:36", "pwnghost", status, face, None, 0, 0, 3, 150, "AUTO",
-                None, None,
+                &mut buf, w, h, 6, 20, "00:22:36", "pwnghost", status, face, None, 0, 0, 3, 150,
+                "AUTO", None, None,
             )
             .unwrap();
         let (ow, oh) = (w * SCALE, h * SCALE);

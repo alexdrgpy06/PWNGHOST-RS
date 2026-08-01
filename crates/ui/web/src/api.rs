@@ -474,6 +474,7 @@ pub async fn trigger_blueducky() -> Json<serde_json::Value> {
     match tokio::process::Command::new(exe)
         .arg("blueducky")
         .arg("inject")
+        .env_remove("NOTIFY_SOCKET")
         .spawn()
     {
         Ok(_) => Json(serde_json::json!({"status": "ok", "message": "blueducky inject started"})),
@@ -608,9 +609,20 @@ pub async fn plugin_webhook(
     use tokio::time::timeout;
 
     let body_str = String::from_utf8_lossy(&body).to_string();
-    let state = state.read().await;
-    let Some(tx) = &state.webhook_tx else {
-        return (StatusCode::NOT_FOUND, "Webhook not configured".to_string()).into_response();
+    // Clone the sender and drop the read guard immediately. The agent's
+    // main loop takes `state.write()` on every poll/display tick, and it
+    // runs the systemd watchdog ping from inside that same loop -- any
+    // `.await` performed while this handler still holds the read guard
+    // (the channel `send` and the up-to-30s reply wait below) starves the
+    // main loop's `write()`, and a starved write() blocks the whole loop
+    // including the watchdog arm, which is what produces the observed
+    // "every arm wedges ~30s in, watchdog SIGABRT ~45s later" pattern.
+    let tx = {
+        let state = state.read().await;
+        let Some(tx) = &state.webhook_tx else {
+            return (StatusCode::NOT_FOUND, "Webhook not configured".to_string()).into_response();
+        };
+        tx.clone()
     };
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let req = WebhookRequest {
@@ -620,10 +632,12 @@ pub async fn plugin_webhook(
         body: body_str,
         reply: reply_tx,
     };
-    if tx.send(req).await.is_err() {
+    // Bounded channel send as well: a full webhook queue must not make this
+    // handler block indefinitely while the main loop drains it.
+    if timeout(Duration::from_secs(5), tx.send(req)).await.is_err() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            "Webhook channel closed".to_string(),
+            "Webhook channel full".to_string(),
         )
             .into_response();
     }

@@ -1,8 +1,32 @@
 # Phase 0 spike — can tweaked pwnagotchi run headless under qemu?
 
-**Verdict:** _(fill after running: GO / PARTIAL / NO-GO)_
+**Verdict:** _(fill after re-running with the fixed config -- see below)_
 
-**Date run:** _(pending — waiting for Docker to free after the image build)_
+**Date run:** 2026-07-31 (first attempt; config bug found and fixed, not yet re-run)
+
+## Progress so far (real signal, not guesses)
+
+- qemu-arm-static successfully executes the ARM Python 3.9.2 interpreter from
+  the decompressed base rootfs -- confirmed (`python3 --version` under chroot).
+- The console script entrypoint is `/usr/local/bin/pwnagotchi` (not
+  `python3 -m pwnagotchi` -- that fails with "pwnagotchi is a package and
+  cannot be directly executed"; `pwnagotchi.cli` doesn't exist either).
+- Launched via the console script under qemu with `PYTHONUNBUFFERED=1`: it
+  ran far enough to load plugins ([update], webcfg, Fix_Services,
+  Session-stats), warn about `ui.fps is 0`, and start generating
+  `/etc/pwnagotchi/id_rsa` -- i.e. real startup logic executes under qemu.
+- **Blocker found and fixed**: my config injection appended dotted-key
+  overrides (`main.iface = ...`, `bettercap.hostname = ...`) onto the base
+  image's own `/etc/pwnagotchi/config.toml`, which already defines those same
+  tables via `[main]`/`[bettercap]`/etc headers (confirmed by reading
+  `pwnagotchi/pwnagotchi/defaults.toml` in this repo's vendored checkout) --
+  a genuine TOML duplicate-key conflict (`Duplicate keys! (line 18 column 1
+  char 505)`), which aborted config load before the agent could fully start.
+  Fixed: `run_spike.sh` now OVERWRITES `config.toml` with one self-contained
+  document (backing up the original to `config.toml.orig` first), validated
+  parseable with `tomllib` on the host before being trusted in-script.
+- Not yet re-run with the fix (Docker was occupied by the image rebuild this
+  session; re-run when free, one Docker job at a time per session policy).
 
 This spike is **throwaway**; only the findings below matter. It answers whether
 the sim can drive the Python side at all, which shapes Phases 2–3 (design R1).

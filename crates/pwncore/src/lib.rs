@@ -516,11 +516,7 @@ impl Mood {
                 "Hey I know {name}!",
                 "Hello {name}, you're new here!",
             ],
-            Mood::Intense => &[
-                "Associating ...",
-                "Yo!",
-                "Associating with {ap} ...",
-            ],
+            Mood::Intense => &["Associating ...", "Yo!", "Associating with {ap} ..."],
             Mood::Cool => &[
                 "Deauthenticating ...",
                 "No more Wi-Fi for you!",
@@ -736,11 +732,27 @@ mod tests {
     }
 
     const ALL_MOODS: &[Mood] = &[
-        Mood::LookR, Mood::LookL, Mood::LookRHappy, Mood::LookLHappy,
-        Mood::Sleep, Mood::Awake, Mood::Bored, Mood::Intense, Mood::Cool,
-        Mood::Happy, Mood::Excited, Mood::Grateful, Mood::Motivated,
-        Mood::Demotivated, Mood::Smart, Mood::Lonely, Mood::Sad, Mood::Angry,
-        Mood::Friend, Mood::Broken, Mood::Upload,
+        Mood::LookR,
+        Mood::LookL,
+        Mood::LookRHappy,
+        Mood::LookLHappy,
+        Mood::Sleep,
+        Mood::Awake,
+        Mood::Bored,
+        Mood::Intense,
+        Mood::Cool,
+        Mood::Happy,
+        Mood::Excited,
+        Mood::Grateful,
+        Mood::Motivated,
+        Mood::Demotivated,
+        Mood::Smart,
+        Mood::Lonely,
+        Mood::Sad,
+        Mood::Angry,
+        Mood::Friend,
+        Mood::Broken,
+        Mood::Upload,
     ];
 
     #[test]
@@ -749,7 +761,9 @@ mod tests {
         // to fall back to a tofu/blocky one -- the exact bug this guards.
         for m in ALL_MOODS {
             assert!(
-                m.face_variants().iter().any(|f| face_is_display_renderable(f)),
+                m.face_variants()
+                    .iter()
+                    .any(|f| face_is_display_renderable(f)),
                 "{m:?} has no display-renderable face variant"
             );
         }
@@ -776,7 +790,7 @@ mod tests {
         assert!(!face_is_display_renderable("(°ロ°)")); // Katakana
         assert!(!face_is_display_renderable("(ಥ﹏ಥ)")); // Kannada + vertical form
         assert!(!face_is_display_renderable("(￣ヘ￣)")); // full-width + Katakana
-        // ...while the clean upstream variants stay allowed.
+                                                          // ...while the clean upstream variants stay allowed.
         assert!(face_is_display_renderable("(⌐■_■)"));
         assert!(face_is_display_renderable("( ⚆_⚆)"));
         assert!(face_is_display_renderable("(°▃▃°)"));

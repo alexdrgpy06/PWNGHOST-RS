@@ -53,6 +53,14 @@ penalty_reboot = -50
 min_recon_time = 5
 max_recon_time = 30
 hop_recon_time = 10
+# 2.4 GHz channels to hop across. Empty = ask the adapter, which is almost
+# always what you want: the supported, non-disabled channels are detected once
+# at startup, so a US-domain board never wastes a hop_recon_time slot on
+# channels 12/13 (which the kernel rejects outright with "Channel is disabled").
+# Set explicitly only to narrow the set further -- entries the adapter rejects
+# are dropped regardless, so this cannot enable a channel your regulatory
+# domain forbids.
+channels = []
 # After this many epochs seeing APs but failing to engage (no valid target /
 # no capture), the agent goes lonely -- angry at 2x. Matches pwnagotchi's
 # `max_misses_for_recon`. Distinct from the blind-epoch (no-AP) cascade.

@@ -1,0 +1,24 @@
+
+[main]
+name = "pwnghost>"
+lang = "en"
+iface = "wlan0mon"
+whitelist = []
+
+[personality]
+deauth = true
+associate = true
+
+[ui.display]
+enabled = true
+display_type = "dummy"
+rotation = 0
+
+[ui.web]
+enabled = true
+address = "127.0.0.1"
+port = 8080
+
+[bettercap]
+hostname = "127.0.0.1"
+port = 8081

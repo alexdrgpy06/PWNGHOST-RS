@@ -1,0 +1,2 @@
+ce1c6bd21c10569b096af56d21283100d3b2e185606c235474dbea9aa2e262e6 *pwnghost-rs-rebased-pi-zero-2w-2.8.9.img.xz
+1263137f17b04cf13df70291471ffd73b1b69ec612c3a71f8b10c967fa042489 *pwnghost-rs-rebased-pi-zero-2w-bullseye64.img.xz

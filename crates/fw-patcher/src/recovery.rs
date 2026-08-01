@@ -18,11 +18,24 @@
 //!   5. Bring interface up (`ip link set wlan0mon up`).
 //!   6. Verify interface presence and promiscuous/monitor status.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+// Used only inside the `#[cfg(target_os = "linux")]` half of
+// `rebuild_monitor_interface`, so they need the same gate. Without it they read
+// as unused imports on a non-Linux dev host; deleting them to silence that
+// warning instead breaks the real ARM cross-compile, which is exactly what
+// happened once -- `cargo check` on Windows compiles the Linux block out
+// entirely and cannot see these being used. Host warnings are not evidence
+// about target code.
+#[cfg(target_os = "linux")]
+use anyhow::Context;
+#[cfg(target_os = "linux")]
 use tokio::process::Command;
-use tracing::{error, info, warn};
+#[cfg(target_os = "linux")]
+use tracing::error;
 
 /// Tracks interface rebuild attempt statistics and rate limiting.
 pub struct RebuildTracker {
@@ -94,7 +107,10 @@ pub fn is_interface_present(iface: &str) -> bool {
 /// 6. Verify `wlan0mon` is present.
 #[cfg(target_os = "linux")]
 pub async fn rebuild_monitor_interface(iface: &str) -> Result<()> {
-    info!("Starting SoftRecover: reloading brcmfmac and rebuilding interface {}", iface);
+    info!(
+        "Starting SoftRecover: reloading brcmfmac and rebuilding interface {}",
+        iface
+    );
 
     // 1. Unload driver
     let _ = Command::new("modprobe")
@@ -123,7 +139,12 @@ pub async fn rebuild_monitor_interface(iface: &str) -> Result<()> {
     // 3. Recreate monitor interface via monstart (if available) or iw
     let monstart_res = Command::new("monstart").output().await;
 
-    if monstart_res.is_err() || !monstart_res.as_ref().map(|o| o.status.success()).unwrap_or(false) {
+    if monstart_res.is_err()
+        || !monstart_res
+            .as_ref()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    {
         info!("monstart command not found or failed, falling back to iw/ip interface bring-up");
 
         // Try adding monitor interface via iw
@@ -161,10 +182,16 @@ pub async fn rebuild_monitor_interface(iface: &str) -> Result<()> {
 
     // 6. Verification
     if is_interface_present(iface) {
-        info!("SoftRecover succeeded: interface {} is present and UP", iface);
+        info!(
+            "SoftRecover succeeded: interface {} is present and UP",
+            iface
+        );
         Ok(())
     } else {
-        error!("SoftRecover failed: interface {} not found in sysfs after rebuild", iface);
+        error!(
+            "SoftRecover failed: interface {} not found in sysfs after rebuild",
+            iface
+        );
         Err(anyhow::anyhow!("Interface {} rebuild failed", iface))
     }
 }
@@ -172,7 +199,10 @@ pub async fn rebuild_monitor_interface(iface: &str) -> Result<()> {
 /// Non-Linux stub for host-side tests and cargo check.
 #[cfg(not(target_os = "linux"))]
 pub async fn rebuild_monitor_interface(iface: &str) -> Result<()> {
-    info!("[STUB] SoftRecover rebuild_monitor_interface called for {}", iface);
+    info!(
+        "[STUB] SoftRecover rebuild_monitor_interface called for {}",
+        iface
+    );
     Ok(())
 }
 

@@ -9,11 +9,27 @@ use ui_display::layout::{LayoutConfig, LayoutEngine};
 use ui_display::ttf::{self, TtfStyle};
 
 const MOODS: &[Mood] = &[
-    Mood::LookR, Mood::LookL, Mood::LookRHappy, Mood::LookLHappy,
-    Mood::Sleep, Mood::Awake, Mood::Bored, Mood::Intense, Mood::Cool,
-    Mood::Happy, Mood::Excited, Mood::Grateful, Mood::Motivated,
-    Mood::Demotivated, Mood::Smart, Mood::Lonely, Mood::Sad, Mood::Angry,
-    Mood::Friend, Mood::Broken, Mood::Upload,
+    Mood::LookR,
+    Mood::LookL,
+    Mood::LookRHappy,
+    Mood::LookLHappy,
+    Mood::Sleep,
+    Mood::Awake,
+    Mood::Bored,
+    Mood::Intense,
+    Mood::Cool,
+    Mood::Happy,
+    Mood::Excited,
+    Mood::Grateful,
+    Mood::Motivated,
+    Mood::Demotivated,
+    Mood::Smart,
+    Mood::Lonely,
+    Mood::Sad,
+    Mood::Angry,
+    Mood::Friend,
+    Mood::Broken,
+    Mood::Upload,
 ];
 
 const SCALE: u32 = 4;
@@ -44,14 +60,34 @@ fn main() {
                 }
             }
             let flag = if fb_glyphs.is_empty() { "   " } else { "!! " };
-            println!("{flag}{:14} {}   fallback=[{}]", format!("{mood:?}"), face, fb_glyphs);
+            println!(
+                "{flag}{:14} {}   fallback=[{}]",
+                format!("{mood:?}"),
+                face,
+                fb_glyphs
+            );
 
             // Render to PNG.
             let mut buf = vec![0u8; (w as usize * h as usize).div_ceil(8)];
             engine
                 .draw_pwnagotchi_frame(
-                    &mut buf, w, h, 6, 20, "00:22:36", "pwnghost",
-                    "Looking around ...", face, None, 0, 0, 3, 150, "AUTO", None, None,
+                    &mut buf,
+                    w,
+                    h,
+                    6,
+                    20,
+                    "00:22:36",
+                    "pwnghost",
+                    "Looking around ...",
+                    face,
+                    None,
+                    0,
+                    0,
+                    3,
+                    150,
+                    "AUTO",
+                    None,
+                    None,
                 )
                 .unwrap();
             let (ow, oh) = (w * SCALE, h * SCALE);
@@ -81,13 +117,35 @@ fn main() {
     // Second pass: render exactly what the DEVICE will show -- Mood::face()
     // now only returns font-clean variants -- for the moods that previously
     // had a broken variant, so we can eyeball the real result.
-    for mood in [Mood::Cool, Mood::Intense, Mood::Sad, Mood::Demotivated, Mood::Lonely, Mood::Sleep] {
+    for mood in [
+        Mood::Cool,
+        Mood::Intense,
+        Mood::Sad,
+        Mood::Demotivated,
+        Mood::Lonely,
+        Mood::Sleep,
+    ] {
         let face = mood.face();
         let mut buf = vec![0u8; (w as usize * h as usize).div_ceil(8)];
         engine
             .draw_pwnagotchi_frame(
-                &mut buf, w, h, 6, 20, "00:22:36", "pwnghost",
-                "Looking around ...", face, None, 0, 0, 3, 150, "AUTO", None, None,
+                &mut buf,
+                w,
+                h,
+                6,
+                20,
+                "00:22:36",
+                "pwnghost",
+                "Looking around ...",
+                face,
+                None,
+                0,
+                0,
+                3,
+                150,
+                "AUTO",
+                None,
+                None,
             )
             .unwrap();
         let (ow, oh) = (w * SCALE, h * SCALE);

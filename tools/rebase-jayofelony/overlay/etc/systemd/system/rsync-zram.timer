@@ -3,8 +3,13 @@ Description=Periodic ZRAM to Disk Sync
 Requires=zram-log.service zram-data.service
 
 [Timer]
-OnBootSec=60
-OnUnitActiveSec=60
+# Shortened from 60s->10s for the active reboot-loop investigation: the zram
+# log/data dirs are RAM-backed and wiped on any hard crash/power loss, so a
+# shorter sync interval bounds how much of the (now debug-level, much more
+# useful) pwnghost.log a crash can destroy before it's flushed to real SD
+# storage. Revert to 60s once the cause is found -- 10s is more SD wear.
+OnBootSec=10
+OnUnitActiveSec=10
 Persistent=true
 
 [Install]

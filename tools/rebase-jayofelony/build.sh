@@ -531,6 +531,51 @@ if ! grep -q 'PWNGHOST DIAGNOSTIC OPTIONS' "$BOOT_MNT/config.txt"; then
 EOF
 fi
 
+# PWNGHOST_LAB_DIAGNOSTICS=1 (default for this build): actively enables
+# ramoops + the hardware watchdog, rather than leaving them as the commented
+# reference block above. This is for an active reboot-loop investigation
+# (constant restarts, uptime resetting, root cause unknown) where converting a
+# freeze into a captured reset is strictly more useful than a silent hang --
+# not something to ship by default once the cause is found. Set
+# PWNGHOST_LAB_DIAGNOSTICS=0 to skip and keep the old commented-only behavior.
+PWNGHOST_LAB_DIAGNOSTICS="${PWNGHOST_LAB_DIAGNOSTICS:-1}"
+if [ "$PWNGHOST_LAB_DIAGNOSTICS" = "1" ] && ! grep -q 'PWNGHOST LAB DIAGNOSTICS (active)' "$BOOT_MNT/config.txt"; then
+    log "Enabling ramoops + hardware watchdog (active lab diagnostics)"
+    cat >> "$BOOT_MNT/config.txt" <<'EOF'
+
+# ---- PWNGHOST LAB DIAGNOSTICS (active) -------------------------------------
+# Hardware watchdog (bcm2835_wdt): if the kernel itself hangs (not just a
+# userspace service), the SoC resets after RuntimeWatchdogSec (systemd side,
+# set in build.sh). Without dtparam=watchdog=on there is no hardware watchdog
+# device for systemd to pet at all, so a true kernel-level hang would never be
+# noticed or reset -- it would just sit there.
+dtparam=watchdog=on
+
+# Kernel panic capture across a reboot -- recovered output appears in
+# /sys/fs/pstore on the NEXT boot after a watchdog-triggered reset. This is
+# what actually answers "did the kernel panic" instead of guessing from
+# symptoms.
+dtoverlay=ramoops
+# ---------------------------------------------------------------------------
+EOF
+fi
+
+# Make systemd itself pet the hardware watchdog enabled above (dtparam=
+# watchdog=on alone only creates the /dev/watchdog device -- nothing pets it
+# without this). RuntimeWatchdogSec=15 means: if systemd's own main loop
+# (PID 1) stalls for 15s -- which happens on a genuine kernel-level hang, not
+# just one crashed service -- the hardware resets the board. Applies to BOTH
+# image variants (OS-level, not app-level); part of the same active lab
+# diagnostics gate as the config.txt block above.
+if [ "$PWNGHOST_LAB_DIAGNOSTICS" = "1" ] && [ -f "$ROOT_MNT/etc/systemd/system.conf" ]; then
+    log "Setting RuntimeWatchdogSec=15 in systemd system.conf"
+    if grep -q '^#\?RuntimeWatchdogSec=' "$ROOT_MNT/etc/systemd/system.conf"; then
+        sed -i 's/^#\?RuntimeWatchdogSec=.*/RuntimeWatchdogSec=15/' "$ROOT_MNT/etc/systemd/system.conf"
+    else
+        echo 'RuntimeWatchdogSec=15' >> "$ROOT_MNT/etc/systemd/system.conf"
+    fi
+fi
+
 # USB gadget: keep the base image's own `modules-load=dwc2,g_ether` exactly as
 # jayofelony ships it (confirmed directly by mounting the real base image --
 # cmdline.txt carries plain `modules-load=dwc2,g_ether`, no idVendor/idProduct
@@ -622,6 +667,11 @@ if [ "$KEEP_PWNAGOTCHI" = "1" ]; then
     install -D -m 755 "$OVERLAY_DIR/usr/local/bin/wifi-country.sh"            "$ROOT_MNT/usr/local/bin/wifi-country.sh"
     install -D -m 644 "$OVERLAY_DIR/etc/systemd/system/bootlog.service"       "$ROOT_MNT/etc/systemd/system/bootlog.service"
     install -D -m 755 "$OVERLAY_DIR/usr/local/bin/bootlog.sh"                 "$ROOT_MNT/usr/local/bin/bootlog.sh"
+    # Diagnostic-only, same active reboot-loop investigation as the Rust image
+    # (see healthbeat.sh's own doc comment) -- generic, doesn't touch pwnagotchi.
+    install -D -m 644 "$OVERLAY_DIR/etc/systemd/system/healthbeat.service"     "$ROOT_MNT/etc/systemd/system/healthbeat.service"
+    install -D -m 644 "$OVERLAY_DIR/etc/systemd/system/healthbeat.timer"       "$ROOT_MNT/etc/systemd/system/healthbeat.timer"
+    install -D -m 755 "$OVERLAY_DIR/usr/local/bin/healthbeat.sh"               "$ROOT_MNT/usr/local/bin/healthbeat.sh"
     # Disable WiFi power-save (SDIO monitor-mode crash trigger, STABILITY_SPEC A1).
     install -D -m 644 "$OVERLAY_DIR/etc/udev/rules.d/70-wifi-powersave-off.rules" "$ROOT_MNT/etc/udev/rules.d/70-wifi-powersave-off.rules"
     # Configure pwnagotchi for the Waveshare 2.13" V4 e-ink. The base ships the
@@ -674,7 +724,25 @@ PWNCFG
     # daemon panics on startup on this board, so remove it entirely: mask the
     # service so nothing -- boot, dependency, or manual start -- can bring it
     # back up. Standalone pwning does not need the mesh.
-    chroot "$ROOT_MNT" /bin/bash -c 'systemctl enable wifi-country.service bootlog.service 2>/dev/null || true; systemctl mask pwngrid-peer.service 2>/dev/null || true'
+    chroot "$ROOT_MNT" /bin/bash -c 'systemctl enable wifi-country.service bootlog.service healthbeat.timer 2>/dev/null || true; systemctl mask pwngrid-peer.service 2>/dev/null || true'
+    # Bump pwnagotchi to --debug logging for the active reboot-loop
+    # investigation (same effort as pwnghost-rs's --log-level debug in the
+    # non-KEEP_PWNAGOTCHI branch). pwnagotchi.service's ExecStart invokes the
+    # launcher without --debug by default (pwnagotchi/log.py: args.debug gates
+    # DEBUG vs INFO level); append it if not already present, tolerant of
+    # whatever exact ExecStart line the base image ships rather than assuming
+    # its exact contents.
+    if [ -f "$ROOT_MNT/etc/systemd/system/pwnagotchi.service" ]; then
+        chroot "$ROOT_MNT" /bin/bash -c '
+            f=/etc/systemd/system/pwnagotchi.service
+            if ! grep -q -- "--debug" "$f"; then
+                sed -i "/^ExecStart=/ s/\$/ --debug/" "$f"
+                echo "build.sh: appended --debug to pwnagotchi.service ExecStart"
+            fi
+        '
+    else
+        echo "build.sh: WARN pwnagotchi.service not found -- --debug not applied" >&2
+    fi
 else
 rsync -a -K "$OVERLAY_DIR/" "$ROOT_MNT/"
 # ROOT_MNT is a loop-mounted ext4 filesystem living inside base.img, which
@@ -741,7 +809,19 @@ chmod 644 /etc/systemd/system/pwnghost-rs.service \
           /etc/systemd/system/buffer-cleaner.service \
           /etc/systemd/system/buffer-cleaner.timer \
           /etc/systemd/system/bootlog.service \
-          /etc/systemd/system/safe-shutdown.service
+          /etc/systemd/system/safe-shutdown.service \
+          /etc/systemd/system/bt-agent.service \
+          /etc/systemd/system/bt-pan@.service \
+          /etc/systemd/system/healthbeat.service \
+          /etc/systemd/system/healthbeat.timer
+# The four units above were missing from this list while every other overlay
+# unit was covered, so they kept whatever mode the Windows bind mount handed
+# rsync, and a real boot logged all four:
+#   Configuration file /etc/systemd/system/bt-pan@.service is marked executable
+#   Configuration file /etc/systemd/system/bt-pan@.service is marked world-writable
+# World-writable unit files that systemd runs as root are a local privilege
+# escalation path, not just log noise -- any account able to write to them
+# chooses what root executes on the next start.
 # wifi-country.service (ported from the from-scratch pi-gen build overlay
 # -- see pi-gen/stage5/01-runtime-overlay -- never carried over here
 # originally, see README.md "Not carried over in this first pass" note)
@@ -754,6 +834,19 @@ chmod 644 /etc/systemd/system/pwnghost-rs.service \
 # Raspberry Pi OS does via raspi-config.
 systemctl enable pwnghost-rs.service bettercap.service wlan_keepalive.service wifi-country.service
 systemctl enable zram-log.service zram-data.service rsync-zram.timer buffer-cleaner.timer bootlog.service safe-shutdown.service 2>/dev/null || true
+# Diagnostic-only (see the PWNGHOST_LAB_DIAGNOSTICS gate in build.sh and the
+# doc comment in healthbeat.sh): frequent boot-partition health breadcrumb for
+# the active reboot-loop investigation.
+# NOTE: this whole section lives inside a single-quoted chroot shell block, so
+# every comment here must stay apostrophe-free (a stray quote mark closes it
+# early), matching the existing convention already documented elsewhere in
+# this file near the dnsmasq.service enable comment below.
+systemctl enable healthbeat.timer 2>/dev/null || true
+# Bump pwnghost-rs to debug logging for the active reboot-loop investigation
+# (part of the same diagnostic effort as healthbeat.timer above). Revert once
+# the cause is found -- debug is noisy and this doubles as a reminder that
+# it is a deliberate, temporary change, not the normal default.
+sed -i "s|^ExecStart=/usr/local/bin/pwnghost-rs --config /etc/pwnghost/config.toml\$|ExecStart=/usr/local/bin/pwnghost-rs --config /etc/pwnghost/config.toml --log-level debug|" /etc/systemd/system/pwnghost-rs.service
 # bt-agent.service registers a NoInputNoOutput pairing agent so a phone
 # can pair without a PIN prompt -- ported over from the from-scratch pi-gen build
 # stage5/01-runtime-overlay (which already had this working) since this

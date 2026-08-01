@@ -95,7 +95,12 @@ impl BettercapClient {
     /// status. Source-grounded shape -- see `crate::session`'s doc comment.
     pub fn wifi_session(&self) -> Result<WifiSession> {
         let url = format!("{}/session/wifi", self.base_url);
-        let resp = match self.agent.get(&url).auth(&self.username, &self.password).call() {
+        let resp = match self
+            .agent
+            .get(&url)
+            .auth(&self.username, &self.password)
+            .call()
+        {
             Ok(resp) => resp,
             Err(ureq::Error::Status(code, resp)) => {
                 let body = resp.into_string().unwrap_or_default();

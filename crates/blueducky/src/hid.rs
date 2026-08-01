@@ -149,7 +149,7 @@ pub enum HidStep {
 pub fn duckyscript_to_steps(payload: &str) -> Result<Vec<HidStep>, String> {
     let ducks = parse_duckyscript(payload)?;
     let mut steps = Vec::new();
-    let mut push_key = |down: [u8; 8], steps: &mut Vec<HidStep>| {
+    let push_key = |down: [u8; 8], steps: &mut Vec<HidStep>| {
         steps.push(HidStep::Report(down.to_vec()));
         steps.push(HidStep::Report(RELEASE.to_vec()));
     };
@@ -283,11 +283,32 @@ mod tests {
         // then the URL chars, etc. -- proving the pause survives to the
         // transport (a previous version dropped it).
         let steps = duckyscript_to_steps(payload).unwrap();
-        assert_eq!(steps[0], HidStep::Report(key_down(HidKey { modifier: 0x08, keycode: 0 }).to_vec()));
+        assert_eq!(
+            steps[0],
+            HidStep::Report(
+                key_down(HidKey {
+                    modifier: 0x08,
+                    keycode: 0
+                })
+                .to_vec()
+            )
+        );
         assert_eq!(steps[1], HidStep::Report(RELEASE.to_vec()));
         assert_eq!(steps[2], HidStep::Delay(500));
         // Exactly one delay, and 90 report steps.
-        assert_eq!(steps.iter().filter(|s| matches!(s, HidStep::Delay(_))).count(), 1);
-        assert_eq!(steps.iter().filter(|s| matches!(s, HidStep::Report(_))).count(), 90);
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|s| matches!(s, HidStep::Delay(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|s| matches!(s, HidStep::Report(_)))
+                .count(),
+            90
+        );
     }
 }

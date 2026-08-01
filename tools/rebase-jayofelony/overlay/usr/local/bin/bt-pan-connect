@@ -40,13 +40,50 @@ DEV_PATH="/org/bluez/hci0/dev_${MAC//:/_}"
 
 echo "Connecting to Bluetooth PAN device: $MAC"
 
-# Ensure the controller is powered, and pair/trust (idempotent -- pairing an
-# already-paired device just logs "AlreadyExists" and continues, per the `||
-# true` here and below; that is expected, not a failure).
+# Power the controller up before anything else -- every command below needs it,
+# and it must happen before discovery, not alongside pairing.
 bluetoothctl <<EOF || true
 power on
 agent NoInputNoOutput
 default-agent
+EOF
+
+# BlueZ can only act on a device it already knows: one that is either paired
+# (persisted under /var/lib/bluetooth) or currently sitting in the adapter's
+# discovery cache. If it is neither, EVERY command -- pair, trust, connect --
+# fails with "Device <MAC> not available", which is exactly what a real boot
+# logged before this check existed:
+#
+#   bt-pan-connect: pair 5C:3E:...    -> Device 5C:3E:... not available
+#   bt-pan-connect: trust 5C:3E:...   -> Device 5C:3E:... not available
+#   bt-pan-connect: connect 5C:3E:... -> Device 5C:3E:... not available
+#   systemd: bt-pan@5C-3E-....service: Failed with result 'exit-code'
+#
+# and the tether then never came up. A freshly flashed card has an empty
+# /var/lib/bluetooth, so this is the *normal* first-boot state, not an edge
+# case. Run a bounded discovery to populate the cache first.
+device_known() {
+    { bluetoothctl devices; bluetoothctl paired-devices; } 2>/dev/null |
+        grep -qi -- "$MAC"
+}
+
+if ! device_known; then
+    echo "$MAC is not in the adapter cache yet -- scanning for it"
+    # --timeout exits scan mode on its own; without it `scan on` never returns.
+    bluetoothctl --timeout 20 scan on >/dev/null 2>&1 || true
+    if ! device_known; then
+        echo "ERROR: $MAC was not discoverable within 20s, so it cannot be paired."
+        echo "Open the phone's Bluetooth settings screen (that is what makes it"
+        echo "visible) and make sure Bluetooth tethering / Personal Hotspot is on."
+        exit 1
+    fi
+    echo "Found $MAC"
+fi
+
+# Pair/trust (idempotent -- pairing an already-paired device just logs
+# "AlreadyExists" and continues, per the `|| true` here and below; that is
+# expected, not a failure).
+bluetoothctl <<EOF || true
 pair $MAC
 trust $MAC
 EOF

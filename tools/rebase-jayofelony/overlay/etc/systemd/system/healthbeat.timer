@@ -1,0 +1,10 @@
+[Unit]
+Description=Run healthbeat.sh every ~5s (diagnostic lab build only)
+
+[Timer]
+OnBootSec=5
+OnUnitActiveSec=5
+AccuracySec=1
+
+[Install]
+WantedBy=timers.target

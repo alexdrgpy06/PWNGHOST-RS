@@ -182,8 +182,31 @@ impl CaptureManager {
                     handshakes.push(handshake);
                 }
                 None => {
-                    warn!("No handshake found in capture, discarding: {:?}", pcapng);
-                    let _ = fs::remove_file(&pcapng).await;
+                    // Deliberately does NOT delete `pcapng`. It used to, and
+                    // that quietly crippled capture: bettercap owns these
+                    // per-AP files and *appends* to them as frames arrive, so
+                    // a 4-way handshake accumulates across M1..M4 over many
+                    // seconds. Deleting the file the first time it didn't yet
+                    // contain a complete handshake threw away every partial
+                    // capture, and since this runs on the 3s bettercap poll,
+                    // a handshake could only ever survive if all four EAPOL
+                    // frames happened to land inside one 3-second window.
+                    // Real pwnagotchi never deletes bettercap's captures.
+                    // Confirmed on hardware: syslog shows the same file
+                    // ("ZFiPhone_b653875f8fa9.pcap") discarded at :37, :40,
+                    // :43 and :46 -- bettercap re-creating it each time and
+                    // us destroying it three seconds later, over and over.
+                    //
+                    // Leaving it costs nothing per poll: `scan_new_captures`
+                    // only re-examines a file whose mtime advanced, so we
+                    // re-run hcxpcapngtool exactly when there are new frames
+                    // to look at, and `cleanup_old` reaps anything stale.
+                    debug!(
+                        "No handshake in {:?} yet -- leaving it for bettercap to finish",
+                        pcapng
+                    );
+                    // The empty/partial .22000 hcxpcapngtool may have just
+                    // written is ours, not bettercap's, so that one does go.
                     let _ = fs::remove_file(&hashcat_tmp).await;
                 }
             }
@@ -319,6 +342,39 @@ mod tests {
             found.len(),
             2,
             "expected exactly the two capture files, got {names:?}"
+        );
+    }
+
+    /// A capture with no handshake *yet* must survive. bettercap appends to
+    /// these per-AP files as EAPOL frames arrive, so deleting one the first
+    /// time it looks incomplete throws away every partial handshake -- and on
+    /// the 3s poll that meant only a handshake completing entirely within one
+    /// window could ever be captured. See the `None` arm of `process_new`.
+    ///
+    /// Deliberately uses a tiny garbage file so the outcome is `None` on both
+    /// paths: `hcxpcapngtool` finds no handshake in it if installed, and the
+    /// <100-byte size heuristic returns `None` if it isn't.
+    #[tokio::test]
+    async fn process_new_keeps_captures_that_have_no_handshake_yet() {
+        let tmp = TempDir::new().unwrap();
+        let staging = tmp.path().join("staging");
+        let final_dir = tmp.path().join("final");
+        let mgr = CaptureManager::new(staging.clone(), final_dir);
+        mgr.init().await.unwrap();
+
+        let capture = staging.join("StillCapturing_aabbccddeeff.pcap");
+        fs::write(&capture, b"no-handshake-here").await.unwrap();
+
+        let handshakes = mgr.process_new().await.unwrap();
+
+        assert!(handshakes.is_empty(), "no handshake should be reported");
+        assert!(
+            capture.exists(),
+            "in-progress capture was deleted; bettercap can never finish the handshake"
+        );
+        assert!(
+            !capture.with_extension("22000").exists(),
+            "our own partial .22000 artifact should not be left behind"
         );
     }
 

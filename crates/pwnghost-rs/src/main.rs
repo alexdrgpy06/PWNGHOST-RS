@@ -66,6 +66,103 @@ mod sd_notify {
     }
 }
 
+/// Main-loop liveness tracking for the systemd watchdog.
+///
+/// The watchdog ping used to be just another arm of the main `select!`, which
+/// made "is this service alive?" mean "did control return to the top of the
+/// loop in the last 45s?". Those are not the same question, and the difference
+/// killed the service in production: the bettercap poll arm alone budgets
+/// `BETTERCAP_JOIN_TIMEOUT` (20s) + a recon re-assert (another 20s) +
+/// `CAPTURE_PROCESS_TIMEOUT` (30s) **sequentially**, so one arm can legitimately
+/// run 70s -- well past the unit's `WatchdogSec=45`. Every per-operation
+/// timeout added to bound a hang was spending a global budget nobody was
+/// tracking, so the "fixes" made a SIGABRT more certain, not less.
+///
+/// The ping now lives in its own task that keeps beating while the loop is
+/// merely *busy*, and stops only when the loop is genuinely *stuck* -- past
+/// `MAIN_LOOP_STALL_LIMIT`, which is deliberately set above the worst-case
+/// legitimate arm duration above. `WatchdogSec=45` then still applies, but it
+/// now bounds how long after we conclude "hung" systemd waits before
+/// restarting, rather than racing normal work.
+mod liveness {
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    /// Longer than the worst-case legitimate `select!` arm (see module docs).
+    /// A loop that hasn't iterated in this long is not busy, it's wedged.
+    pub const MAIN_LOOP_STALL_LIMIT_SECS: u64 = 90;
+
+    /// Which `select!` arm is currently in flight. Sampled by the watchdog task
+    /// when the loop goes quiet, so the log names the culprit instead of
+    /// leaving the same "activity then silence then SIGABRT" signature that
+    /// made this bug take several blind flash cycles to place.
+    #[derive(Clone, Copy)]
+    #[repr(u8)]
+    pub enum Arm {
+        Idle = 0,
+        BettercapPoll = 1,
+        Epoch = 2,
+        Display = 3,
+        RecoverySave = 4,
+        Webhook = 5,
+    }
+
+    pub fn arm_name(tag: u8) -> &'static str {
+        match tag {
+            1 => "bettercap_poll",
+            2 => "epoch",
+            3 => "display",
+            4 => "recovery_save",
+            5 => "webhook",
+            _ => "idle/select",
+        }
+    }
+
+    /// Shared heartbeat: seconds-since-start of the last main-loop iteration,
+    /// plus the arm tag currently being executed.
+    #[derive(Clone)]
+    pub struct Heartbeat {
+        start: Instant,
+        last_iteration_secs: Arc<AtomicU64>,
+        arm: Arc<AtomicU8>,
+    }
+
+    impl Heartbeat {
+        pub fn new() -> Self {
+            Self {
+                start: Instant::now(),
+                last_iteration_secs: Arc::new(AtomicU64::new(0)),
+                arm: Arc::new(AtomicU8::new(Arm::Idle as u8)),
+            }
+        }
+
+        /// Called at the top of every main-loop iteration.
+        pub fn beat(&self) {
+            self.last_iteration_secs
+                .store(self.start.elapsed().as_secs(), Ordering::Relaxed);
+            self.arm.store(Arm::Idle as u8, Ordering::Relaxed);
+        }
+
+        /// Called at the head of each `select!` arm body.
+        pub fn enter(&self, arm: Arm) {
+            self.arm.store(arm as u8, Ordering::Relaxed);
+        }
+
+        /// How long since the loop last iterated, in seconds.
+        pub fn stalled_for_secs(&self) -> u64 {
+            self.start
+                .elapsed()
+                .as_secs()
+                .saturating_sub(self.last_iteration_secs.load(Ordering::Relaxed))
+        }
+
+        pub fn current_arm(&self) -> &'static str {
+            arm_name(self.arm.load(Ordering::Relaxed))
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "pwnghost-rs",
@@ -238,12 +335,125 @@ fn animated_face(
     base_face
 }
 
-fn check_internet() -> bool {
-    std::process::Command::new("ping")
-        .args(["-n", "1", "-w", "2000", "8.8.8.8"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// The 2.4 GHz channels this machine's wifi hardware reports as usable, in
+/// ascending order, or `None` if that can't be determined.
+///
+/// Parses `iw phy`, skipping any frequency marked `(disabled)` -- that marker
+/// is precisely what the kernel rejects with "Channel is disabled", the error
+/// bettercap logged 195 times on the flashed `REGDOMAIN=US` card while the
+/// agent kept asking for channel 12. Restricted to the 2.4 GHz band (2400-2500
+/// MHz) because that's the band this agent operates in; 5 GHz entries from a
+/// dual-band adapter would otherwise enter the hop rotation and strand it on
+/// channels its monitor interface isn't reconning.
+///
+/// `(no IR)` channels are deliberately kept: "no initiating radiation" still
+/// permits passive monitoring, which is the bulk of what this does.
+async fn detect_supported_channels() -> Option<Vec<u8>> {
+    const IW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let iw = tokio::process::Command::new("iw")
+        .arg("phy")
+        .kill_on_drop(true)
+        .output();
+    let out = match tokio::time::timeout(IW_TIMEOUT, iw).await {
+        Ok(Ok(out)) if out.status.success() => out,
+        Ok(Ok(out)) => {
+            debug!("`iw phy` exited with {}", out.status);
+            return None;
+        }
+        Ok(Err(e)) => {
+            debug!("could not run `iw phy`: {}", e);
+            return None;
+        }
+        Err(_) => {
+            warn!("`iw phy` exceeded {:?}", IW_TIMEOUT);
+            return None;
+        }
+    };
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut channels: Vec<u8> = Vec::new();
+    for line in text.lines() {
+        // e.g. "\t\t\t* 2412 MHz [1] (20.0 dBm)"
+        //      "\t\t\t* 2472 MHz [13] (disabled)"
+        let line = line.trim();
+        if !line.starts_with('*') || !line.contains("MHz [") || line.contains("(disabled)") {
+            continue;
+        }
+        let Some(mhz) = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|f| f.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !(2400..=2500).contains(&mhz) {
+            continue;
+        }
+        let Some(ch) = line
+            .split_once('[')
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .and_then(|(num, _)| num.trim().parse::<u8>().ok())
+        else {
+            continue;
+        };
+        if !channels.contains(&ch) {
+            channels.push(ch);
+        }
+    }
+
+    if channels.is_empty() {
+        return None;
+    }
+    channels.sort_unstable();
+    Some(channels)
+}
+
+/// True if the internet is reachable, tested with a single ICMP echo.
+///
+/// The flag spelling here is Linux/iputils, and that distinction was the cause
+/// of the production watchdog kills. This used to run
+/// `ping -n 1 -w 2000 8.8.8.8`, which is **Windows** `ping` syntax (`-n` =
+/// count, `-w` = milliseconds). On iputils `-n` takes no argument, so `1` was
+/// parsed as the destination and `-w 2000` as a **2000 second** deadline: a
+/// subprocess that sat there for over half an hour whenever the network was
+/// down. It was awaited inline in the display arm of the main `select!` (every
+/// 30 display ticks, so roughly every 30s), which stalled the entire loop --
+/// radio, capture, healer, watchdog notify, everything -- until systemd's
+/// `WatchdogSec=45` fired.
+///
+/// Confirmed on hardware rather than reasoned about: `/var/log/syslog` on the
+/// flashed card shows `pwnghost-rs.service: Watchdog timeout (limit 45s)!`
+/// immediately followed by SIGABRT to *both* pwnghost-rs and a still-running
+/// `ping` child in the same cgroup. The ~30s restart cycle that produced is
+/// also what the e-ink panel was "randomly" flashing about: every restart
+/// re-runs the display init.
+///
+/// Linux spelling: `-c 1` one echo, `-W 2` seconds to wait for that reply,
+/// `-w 3` hard overall deadline, `-n` numeric-only so a wedged DNS resolver
+/// can't block on its own. Belt and braces on top of the correct flags, since
+/// this call sits on the main loop's critical path: an outer tokio timeout, and
+/// `kill_on_drop` so a `ping` that somehow outlives it is reaped instead of
+/// lingering in the cgroup.
+async fn check_internet() -> bool {
+    const INTERNET_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let ping = tokio::process::Command::new("ping")
+        .args(["-n", "-c", "1", "-W", "2", "-w", "3", "8.8.8.8"])
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(INTERNET_CHECK_TIMEOUT, ping).await {
+        Ok(Ok(out)) => out.status.success(),
+        Ok(Err(e)) => {
+            debug!("internet check: could not run ping: {}", e);
+            false
+        }
+        Err(_) => {
+            warn!(
+                "internet check: ping exceeded {:?} -- treating as offline",
+                INTERNET_CHECK_TIMEOUT
+            );
+            false
+        }
+    }
 }
 
 /// CPU temperature in Celsius from the kernel thermal zone (Linux/Pi). Returns
@@ -293,7 +503,7 @@ fn read_mem_percent() -> Option<f32> {
 /// file read per ~1s display tick, same cost class as the readers above.
 fn blueducky_mode_code() -> Option<String> {
     const FRESH_SECS: u64 = 60;
-    let store = blueducky::state::StateStore::new(blueducky::DEFAULT_STATE_PATH);
+    let store = blueducky::state::StateStore::new(&blueducky::default_state_path());
     let st: blueducky::state::BlueduckyState = store.load().ok()??;
     let last = st.last_attempt_unix?;
     let now = std::time::SystemTime::now()
@@ -654,6 +864,41 @@ async fn main() -> anyhow::Result<()> {
     // doc comment for the real-world consequence this had.
     agent.whitelist = config.main.whitelist.clone();
 
+    // Constrain hopping to channels this adapter's regulatory domain actually
+    // permits. The hop set used to be a hardcoded 1-13; on the flashed
+    // `REGDOMAIN=US` card that produced 195 `Channel is disabled` errors from
+    // bettercap in one short run, each burning a full `hop_recon_time` on a
+    // channel the kernel would never allow. `personality.channels` narrows it
+    // further if set; detection failure leaves the built-in order untouched.
+    {
+        let detected = detect_supported_channels().await;
+        let configured = &config.personality.channels;
+        let allowed: Option<Vec<u8>> = match (detected, configured.is_empty()) {
+            (Some(d), true) => Some(d),
+            // Intersect: config may narrow the adapter's set, never widen it
+            // past what the regulatory domain permits.
+            (Some(d), false) => Some(
+                configured
+                    .iter()
+                    .copied()
+                    .filter(|c| d.contains(c))
+                    .collect(),
+            ),
+            (None, false) => Some(configured.clone()),
+            (None, true) => None,
+        };
+        match allowed {
+            Some(list) if !list.is_empty() => {
+                info!("channel hop set: {:?}", list);
+                agent.set_channels(&list);
+            }
+            _ => warn!(
+                "could not determine usable channels; keeping default hop order {:?}",
+                agent.channels()
+            ),
+        }
+    }
+
     // Load Lua plugins: built-ins (embedded via `include_str!`) plus any
     // user plugins found under `config.main.custom_plugins`.
     match agent::PluginManager::load(&config).await {
@@ -838,9 +1083,10 @@ async fn main() -> anyhow::Result<()> {
     let mut was_online = false;
     let mut previous_peers: Vec<(String, String)> = Vec::new();
 
-    // systemd watchdog ping. Harmless if the unit doesn't set
-    // `WatchdogSec=`; ready to use as soon as it does.
-    let mut watchdog_interval = tokio::time::interval(tokio::time::Duration::from_secs(15));
+    // Main-loop liveness, pinged to systemd from a dedicated task below rather
+    // than from a `select!` arm. See the `liveness` module docs for why that
+    // distinction is the whole bug.
+    let heartbeat = liveness::Heartbeat::new();
 
     // Periodic recovery save, throttled to `recovery_manager.save_interval()`
     // (real wall-clock time, independent of the epoch tick rate) rather than
@@ -863,6 +1109,43 @@ async fn main() -> anyhow::Result<()> {
         warn!("sd_notify READY=1 failed: {}", e);
     }
 
+    // Watchdog pinger. Independent of main-loop scheduling on purpose: it keeps
+    // beating while the loop is busy inside a long-but-bounded arm, and goes
+    // silent (letting systemd restart us) only once the loop has genuinely not
+    // iterated for `MAIN_LOOP_STALL_LIMIT_SECS`. The `error!` names the arm that
+    // was in flight, so the next occurrence is diagnosable from one log line
+    // instead of another blind flash cycle.
+    {
+        let heartbeat = heartbeat.clone();
+        tokio::spawn(async move {
+            let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(15));
+            let mut reported_stall = false;
+            loop {
+                ping_interval.tick().await;
+                let stalled = heartbeat.stalled_for_secs();
+                if stalled <= liveness::MAIN_LOOP_STALL_LIMIT_SECS {
+                    if reported_stall {
+                        info!("main loop recovered after {}s stall", stalled);
+                        reported_stall = false;
+                    }
+                    if let Err(e) = sd_notify::watchdog() {
+                        warn!("sd_notify WATCHDOG=1 failed: {}", e);
+                    }
+                } else if !reported_stall {
+                    reported_stall = true;
+                    error!(
+                        "main loop stalled {}s in arm `{}` (limit {}s) -- withholding \
+                         systemd watchdog ping; systemd will restart the service if \
+                         this does not clear",
+                        stalled,
+                        heartbeat.current_arm(),
+                        liveness::MAIN_LOOP_STALL_LIMIT_SECS
+                    );
+                }
+            }
+        });
+    }
+
     // Real pwnagotchi fires plugins' `on_ready` once at startup, after
     // everything else is up -- previously the only hook ever invoked was
     // `on_epoch`, so plugins needing one-time setup (grid announcing this
@@ -872,15 +1155,36 @@ async fn main() -> anyhow::Result<()> {
     }
 
     loop {
+        heartbeat.beat();
         tokio::select! {
             _ = bettercap_poll_interval.tick() => {
+                heartbeat.enter(liveness::Arm::BettercapPoll);
                 // Real perception: pull bettercap's live AP+client list and
                 // feed it to the agent. Previously `agent.aps` was only
                 // ever populated by tests (AngryOxide exposed no such data
                 // over its CLI/stdout interface), so targeting/mood/RL
                 // features always saw an empty world; this is the fix.
                 let bc_for_session = bc.clone();
-                match tokio::task::spawn_blocking(move || bc_for_session.wifi_session()).await {
+                // Bound the join: `wifi_session` runs in a blocking thread
+                // and ureq has its own 10s connect/read timeout, but a
+                // socket wedged at the kernel level (or a blocking-pool
+                // thread stuck behind a previous hang) can defeat that and
+                // starve this `select!` arm past the 45s systemd watchdog
+                // limit -- the watchdog tick below only fires when control
+                // returns to the top of the loop. Cap the whole join so a
+                // stuck bettercap can never take down the service.
+                const BETTERCAP_JOIN_TIMEOUT: std::time::Duration =
+                    std::time::Duration::from_secs(20);
+                let join = tokio::task::spawn_blocking(move || bc_for_session.wifi_session());
+                let polled = tokio::time::timeout(BETTERCAP_JOIN_TIMEOUT, join).await;
+                let result = match polled {
+                    Ok(join_result) => join_result.map_err(anyhow::Error::from),
+                    Err(_) => Err(anyhow::anyhow!(
+                        "bettercap wifi_session join timed out after {:?}",
+                        BETTERCAP_JOIN_TIMEOUT
+                    )),
+                };
+                match result {
                     Ok(Ok(session)) => {
                         // Bettercap answered: healthy heartbeat. Feeds the
                         // Healer's 6-layer state machine (`check_healing`
@@ -903,14 +1207,36 @@ async fn main() -> anyhow::Result<()> {
                             info!("bettercap reachable again -- re-asserting recon bootstrap");
                             let bc_boot = bc.clone();
                             let cmd = bootstrap_cmd.clone();
-                            match tokio::task::spawn_blocking(move || bc_boot.run_command(&cmd)).await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => warn!("recon re-assert failed: {}", e),
-                                Err(je) => warn!("recon re-assert task panicked: {}", je),
+                            // Same bounding rationale as the poll above: a
+                            // wedged socket must not be able to starve this
+                            // `select!` arm past the systemd watchdog limit.
+                            let join = tokio::task::spawn_blocking(move || bc_boot.run_command(&cmd));
+                            let boot_result = tokio::time::timeout(
+                                BETTERCAP_JOIN_TIMEOUT,
+                                join,
+                            )
+                            .await;
+                            match boot_result {
+                                Ok(join_result) => match join_result {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => warn!("recon re-assert failed: {}", e),
+                                    Err(je) => warn!("recon re-assert task panicked: {}", je),
+                                },
+                                Err(_) => warn!(
+                                    "recon re-assert join timed out after {:?}",
+                                    BETTERCAP_JOIN_TIMEOUT
+                                ),
                             }
                         }
                         bettercap_reachable = true;
                         let aps = session.to_pwncore();
+                        // Diagnostic bisect point (reboot-loop investigation):
+                        // the wedge signature observed in syslog is a bettercap
+                        // GET 200 then total silence until SIGABRT -- this log
+                        // marks that the poll body survived the GET and reached
+                        // the state-write, distinguishing "stuck in state
+                        // write/broadcast/plugins" from "stuck in process_new".
+                        debug!("bettercap poll ok: {} aps decoded", aps.len());
                         if let Some(ref state_arc) = web_state {
                             state_arc.write().await.aps = aps.clone();
                         }
@@ -978,9 +1304,23 @@ async fn main() -> anyhow::Result<()> {
                 // already used for AngryOxide -- we don't need bettercap's
                 // websocket event stream for this).
                 if let Some(cm) = agent.capture_manager.clone() {
-                    match cm.process_new().await {
-                        Ok(handshakes) => {
-                            for hs in handshakes {
+                    // Bound the capture pipeline: `process_new` runs
+                    // `hcxpcapngtool` as a subprocess with no timeout of its
+                    // own (crates/agent/src/capture.rs::extract_handshake),
+                    // and a wedged subprocess must not be able to starve this
+                    // `select!` arm past the systemd watchdog limit -- same
+                    // bounding rationale as the bettercap join above.
+                    const CAPTURE_PROCESS_TIMEOUT: std::time::Duration =
+                        std::time::Duration::from_secs(30);
+                    let process_result = tokio::time::timeout(
+                        CAPTURE_PROCESS_TIMEOUT,
+                        cm.process_new(),
+                    )
+                    .await;
+                    match process_result {
+                        Ok(handshakes_result) => match handshakes_result {
+                            Ok(handshakes) => {
+                                for hs in handshakes {
                                 info!(
                                     "Captured handshake: {} ({:?})",
                                     hs.bssid, hs.handshake_type
@@ -1034,9 +1374,15 @@ async fn main() -> anyhow::Result<()> {
                         }
                         Err(e) => warn!("Capture processing failed: {}", e),
                     }
+                    Err(_elapsed) => warn!(
+                        "Capture processing timed out after {:?} (wedged hcxpcapngtool?)",
+                        CAPTURE_PROCESS_TIMEOUT
+                    ),
                 }
             }
+            }
             _ = interval.tick() => {
+                heartbeat.enter(liveness::Arm::Epoch);
                 let previous_mood = agent.current_mood();
 
                 // Tick agent
@@ -1301,6 +1647,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             _ = display_interval.tick() => {
+                heartbeat.enter(liveness::Arm::Display);
                 // Redraws every second regardless of the (much slower)
                 // agent/epoch cadence above -- matches real pwnagotchi's
                 // `ui.fps=1` e-ink convention. Only `latest_face` is
@@ -1314,8 +1661,7 @@ async fn main() -> anyhow::Result<()> {
 
                     // Internet connectivity check every 30 ticks
                     if display_tick % 30 == 0 {
-                        let online =
-                            tokio::task::spawn_blocking(check_internet).await.unwrap_or(false);
+                        let online = check_internet().await;
                         if online && !was_online {
                             info!("Internet available");
                             if let Err(e) = agent.plugins.on_internet_available().await {
@@ -1496,8 +1842,21 @@ async fn main() -> anyhow::Result<()> {
                             // the browser cache is cheap even when we skip
                             // the physical e-ink update.
                             if let Some(ref state_arc) = web_state {
-                                if let Ok(png) = d.frame_png().await {
-                                    state_arc.write().await.frame_png = png;
+                                // `frame_png` must not be able to wedge this
+                                // arm either -- like `draw`/`update` below, it
+                                // touches the same framebuffer mutex the
+                                // (bounded) draw path holds, so a stuck panel
+                                // lock must not stall the whole loop including
+                                // the watchdog tick.
+                                match tokio::time::timeout(DISPLAY_OP_TIMEOUT, d.frame_png()).await {
+                                    Ok(Ok(png)) => {
+                                        state_arc.write().await.frame_png = png;
+                                    }
+                                    Ok(Err(e)) => warn!("Display frame_png failed: {}", e),
+                                    Err(_) => warn!(
+                                        "Display frame_png timed out after {:?} (possible stuck BUSY line)",
+                                        DISPLAY_OP_TIMEOUT
+                                    ),
                                 }
                             }
                             // Only push to the physical e-ink panel when
@@ -1517,18 +1876,20 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            _ = watchdog_interval.tick() => {
-                if let Err(e) = sd_notify::watchdog() {
-                    warn!("sd_notify WATCHDOG=1 failed: {}", e);
-                }
-            }
+            // NOTE: there is deliberately no watchdog arm here any more. Pinging
+            // systemd from inside this `select!` conflated "the loop is alive"
+            // with "the loop is idle enough to reach the top", and a single
+            // legitimately-long arm (see the `liveness` module docs) then read
+            // as a hang. The ping now comes from its own task.
             _ = recovery_save_interval.tick() => {
+                heartbeat.enter(liveness::Arm::RecoverySave);
                 recovery_manager.update_from_agent(&agent);
                 if let Err(e) = recovery_manager.save().await {
                     warn!("Failed to save recovery state: {}", e);
                 }
             }
             r = webhook_rx.recv() => {
+                heartbeat.enter(liveness::Arm::Webhook);
                 let Some(req) = r else { break; };
                 let (status, response) = agent.plugins.on_webhook(
                     &req.plugin_name,

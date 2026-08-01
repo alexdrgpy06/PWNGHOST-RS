@@ -201,9 +201,18 @@ mod tests {
     #[test]
     fn defaults_keep_every_sdio_path_disabled() {
         let cfg = BootCfg::default();
-        assert!(!cfg.fw_monitor, "fw_monitor must default off: it drives raw SDIO firmware-RAM I/O");
-        assert!(!cfg.healer_rebuild, "healer_rebuild must default off: it unloads brcmfmac under a live interface");
-        assert!(cfg.display, "display is not on the SDIO bus and its failures are already non-fatal");
+        assert!(
+            !cfg.fw_monitor,
+            "fw_monitor must default off: it drives raw SDIO firmware-RAM I/O"
+        );
+        assert!(
+            !cfg.healer_rebuild,
+            "healer_rebuild must default off: it unloads brcmfmac under a live interface"
+        );
+        assert!(
+            cfg.display,
+            "display is not on the SDIO bus and its failures are already non-fatal"
+        );
     }
 
     #[test]
@@ -231,10 +240,16 @@ mod tests {
     #[test]
     fn accepts_the_spellings_a_person_would_type() {
         for on in ["1", "true", "TRUE", "yes", "on", "Enabled"] {
-            assert!(BootCfg::parse(&format!("fw_monitor={on}")).fw_monitor, "{on}");
+            assert!(
+                BootCfg::parse(&format!("fw_monitor={on}")).fw_monitor,
+                "{on}"
+            );
         }
         for off in ["0", "false", "No", "off", "disabled"] {
-            assert!(BootCfg::parse(&format!("display={off}")).display == false, "{off}");
+            assert!(
+                BootCfg::parse(&format!("display={off}")).display == false,
+                "{off}"
+            );
         }
     }
 

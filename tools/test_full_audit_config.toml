@@ -1,0 +1,35 @@
+
+[main]
+name = "pwnghost-parity-test"
+lang = "en"
+iface = "wlan0mon"
+whitelist = []
+
+[main.log]
+path = "tools/pwnghost-audit.log"
+path_debug = "tools/pwnghost-audit-debug.log"
+
+[personality]
+deauth = true
+associate = true
+min_recon_time = 2
+max_recon_time = 4
+hop_recon_time = 2
+throttle = 1
+
+[ui.display]
+enabled = true
+display_type = "dummy"
+rotation = 0
+
+[ui.web]
+enabled = true
+address = "127.0.0.1"
+port = 8080
+
+[bettercap]
+hostname = "127.0.0.1"
+port = 8081
+username = "pwnghost"
+password = "pwnghost"
+handshakes = "I:/PWNGHOST-RS/tools/test_handshakes"
