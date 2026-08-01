@@ -147,7 +147,7 @@ enabled = true
 enabled = true
 
 [plugins.auto_update]
-enabled = true
+enabled = false
 
 [plugins.bt_tether]
 enabled = false

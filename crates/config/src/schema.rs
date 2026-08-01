@@ -105,7 +105,6 @@ fn default_plugins() -> HashMap<String, PluginConfig> {
     for name in [
         "auto_tune",
         "auto_backup",
-        "auto_update",
         "cache",
         "fix_services",
         "grid",
@@ -134,6 +133,7 @@ fn default_plugins() -> HashMap<String, PluginConfig> {
     // never parsed at runtime -- `PwnConfig::default()` here is the real
     // source of truth).**
     for name in [
+        "auto_update",
         "bt_tether",
         "blueducky",
         "gps",
@@ -1040,6 +1040,7 @@ mod tests {
         // don't have.
         let config = PwnConfig::default();
         for name in [
+            "auto_update",
             "wpa_sec",
             "wigle",
             "ohcapi",
