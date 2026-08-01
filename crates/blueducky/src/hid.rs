@@ -131,56 +131,66 @@ pub fn parse_duckyscript(payload: &str) -> Result<Vec<Duck>, String> {
     Ok(out)
 }
 
-/// Expand a DuckyScript payload into a flat list of HID reports (key-down
-/// followed by release for every key). Errors on the first unknown
-/// character or directive.
-pub fn duckyscript_to_reports(payload: &str) -> Result<Vec<Vec<u8>>, String> {
+/// One step the transport plays in order: either write an 8-byte HID report,
+/// or sleep for `Delay(ms)`. Keeping DELAY inline (rather than dropping it)
+/// is what lets a payload like `GUI` / `DELAY 500` / `STRING <url>` / `ENTER`
+/// actually work -- the pause after GUI gives the target's launcher/search
+/// time to appear before the URL is typed. A previous version discarded every
+/// DELAY (`Duck::Delay(_) => {}`) and relied on a single fixed inter-report
+/// delay, so the URL was typed before anything was ready to receive it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HidStep {
+    Report(Vec<u8>),
+    Delay(u64),
+}
+
+/// Expand a DuckyScript payload into an ordered step stream (reports + delays).
+/// Errors on the first unknown character or directive.
+pub fn duckyscript_to_steps(payload: &str) -> Result<Vec<HidStep>, String> {
     let ducks = parse_duckyscript(payload)?;
-    let mut reports = Vec::new();
+    let mut steps = Vec::new();
+    let mut push_key = |down: [u8; 8], steps: &mut Vec<HidStep>| {
+        steps.push(HidStep::Report(down.to_vec()));
+        steps.push(HidStep::Report(RELEASE.to_vec()));
+    };
     for d in ducks {
         match d {
             Duck::String(s) => {
                 for c in s.chars() {
-                    let (down, release) = char_reports(c)
+                    let (down, _release) = char_reports(c)
                         .ok_or_else(|| format!("unsupported character in payload: {c:?}"))?;
-                    reports.push(down.to_vec());
-                    reports.push(release.to_vec());
+                    push_key(down, &mut steps);
                 }
             }
-            Duck::Enter => {
-                reports.push(
-                    key_down(HidKey {
-                        modifier: 0,
-                        keycode: 0x28,
-                    })
-                    .to_vec(),
-                );
-                reports.push(RELEASE.to_vec());
-            }
-            Duck::Delay(_) => {} // delays are applied by the transport
-            Duck::Gui => {
-                reports.push(
-                    key_down(HidKey {
-                        modifier: 0x08,
-                        keycode: 0,
-                    })
-                    .to_vec(),
-                );
-                reports.push(RELEASE.to_vec());
-            }
+            Duck::Enter => push_key(
+                key_down(HidKey {
+                    modifier: 0,
+                    keycode: 0x28,
+                }),
+                &mut steps,
+            ),
+            Duck::Gui => push_key(
+                key_down(HidKey {
+                    modifier: 0x08,
+                    keycode: 0,
+                }),
+                &mut steps,
+            ),
+            Duck::Delay(ms) => steps.push(HidStep::Delay(ms)),
         }
     }
-    Ok(reports)
+    Ok(steps)
 }
 
-/// Extract the delays (ms) between report bursts, for the transport.
-pub fn duckyscript_delays(payload: &str) -> Result<Vec<u64>, String> {
-    let ducks = parse_duckyscript(payload)?;
-    Ok(ducks
+/// Flat list of just the HID reports (no delays). Retained for callers/tests
+/// that only care about the report sequence; use [`duckyscript_to_steps`] for
+/// the transport so DELAYs are honored.
+pub fn duckyscript_to_reports(payload: &str) -> Result<Vec<Vec<u8>>, String> {
+    Ok(duckyscript_to_steps(payload)?
         .into_iter()
-        .filter_map(|d| match d {
-            Duck::Delay(ms) => Some(ms),
-            _ => None,
+        .filter_map(|s| match s {
+            HidStep::Report(r) => Some(r),
+            HidStep::Delay(_) => None,
         })
         .collect())
 }
@@ -268,7 +278,16 @@ mod tests {
         // Last report is the ENTER release
         assert_eq!(reports[89], RELEASE);
         assert_eq!(reports[88][2], 0x28);
-        // Delays extracted separately
-        assert_eq!(duckyscript_delays(payload).unwrap(), vec![500]);
+
+        // The step stream keeps the DELAY inline: GUI down+up, then Delay(500),
+        // then the URL chars, etc. -- proving the pause survives to the
+        // transport (a previous version dropped it).
+        let steps = duckyscript_to_steps(payload).unwrap();
+        assert_eq!(steps[0], HidStep::Report(key_down(HidKey { modifier: 0x08, keycode: 0 }).to_vec()));
+        assert_eq!(steps[1], HidStep::Report(RELEASE.to_vec()));
+        assert_eq!(steps[2], HidStep::Delay(500));
+        // Exactly one delay, and 90 report steps.
+        assert_eq!(steps.iter().filter(|s| matches!(s, HidStep::Delay(_))).count(), 1);
+        assert_eq!(steps.iter().filter(|s| matches!(s, HidStep::Report(_))).count(), 90);
     }
 }

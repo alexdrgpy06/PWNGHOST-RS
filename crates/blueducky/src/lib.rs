@@ -175,7 +175,7 @@ async fn inject_once(opts: &PluginOpts, store: &state::StateStore) -> Result<()>
     );
     st.cycle_index = (st.cycle_index + 1) % ranked.len().max(1);
 
-    let reports = hid::duckyscript_to_reports(&opts.payload)
+    let steps = hid::duckyscript_to_steps(&opts.payload)
         .map_err(|e| anyhow::anyhow!("payload error: {e}"))?;
 
     st.last_target_mac = Some(target.mac.clone());
@@ -184,7 +184,7 @@ async fn inject_once(opts: &PluginOpts, store: &state::StateStore) -> Result<()>
     st.last_attempt_unix = Some(now);
     st.last_error = None;
 
-    let ok = inject_target(&target.mac, &reports).await;
+    let ok = inject_target(&target.mac, &steps).await;
     match ok {
         Ok(()) => {
             st.success_count += 1;
@@ -228,12 +228,12 @@ async fn iface_from_config() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-async fn inject_target(mac: &str, reports: &[Vec<u8>]) -> Result<()> {
-    inject::inject_l2cap(mac, reports, 25).await
+async fn inject_target(mac: &str, steps: &[hid::HidStep]) -> Result<()> {
+    inject::inject_l2cap(mac, steps, 25).await
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn inject_target(_mac: &str, _reports: &[Vec<u8>]) -> Result<()> {
+async fn inject_target(_mac: &str, _steps: &[hid::HidStep]) -> Result<()> {
     Err(anyhow::anyhow!(
         "L2CAP injection requires Linux (this build is not a Linux target)"
     ))
