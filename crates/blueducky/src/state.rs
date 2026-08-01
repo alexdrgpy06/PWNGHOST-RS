@@ -3,7 +3,25 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+
+const HISTORY_LIMIT: usize = 20;
+
+/// One past injection attempt, oldest evicted first once `HISTORY_LIMIT` is
+/// reached. Added so the web UI can show a real timeline instead of only
+/// the single latest result `BlueduckyState`'s other fields already
+/// tracked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AttemptRecord {
+    pub target_mac: String,
+    pub target_name: String,
+    /// "rickroll" | "failed" | "scan-empty" -- same vocabulary as the
+    /// existing `last_action` field.
+    pub action: String,
+    pub error: Option<String>,
+    pub unix_time: u64,
+}
 
 /// Blueducky persistent state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -18,6 +36,20 @@ pub struct BlueduckyState {
     pub last_attempt_unix: Option<u64>,
     pub cycle_index: usize,
     pub last_error: Option<String>,
+    /// `#[serde(default)]` so an existing state.json written before this
+    /// field existed still loads cleanly (missing key = empty history, not
+    /// a parse error).
+    #[serde(default)]
+    pub history: VecDeque<AttemptRecord>,
+}
+
+impl BlueduckyState {
+    pub fn record_attempt(&mut self, record: AttemptRecord) {
+        if self.history.len() >= HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(record);
+    }
 }
 
 /// Loads/saves [`BlueduckyState`] to a JSON file.
@@ -77,6 +109,7 @@ mod tests {
             last_attempt_unix: Some(1234),
             cycle_index: 2,
             last_error: None,
+            history: Default::default(),
         };
         store.save(&st).unwrap();
         let loaded = store.load().unwrap().unwrap();
@@ -93,5 +126,62 @@ mod tests {
         store.save(&st).unwrap();
         let st2 = store.load().unwrap().unwrap();
         assert_eq!(st2.success_count, 1);
+    }
+
+    #[test]
+    fn record_attempt_caps_history_length() {
+        let mut st = BlueduckyState::default();
+        for i in 0..25u64 {
+            st.record_attempt(AttemptRecord {
+                target_mac: format!("AA:BB:CC:DD:EE:{:02X}", i),
+                target_name: "x".into(),
+                action: "rickroll".into(),
+                error: None,
+                unix_time: i,
+            });
+        }
+        assert_eq!(st.history.len(), 20);
+        // Oldest 5 evicted -- the remaining oldest entry is #5.
+        assert_eq!(st.history.front().unwrap().unix_time, 5);
+    }
+
+    #[test]
+    fn history_round_trips_through_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path().join("bd.json"));
+        let mut st = BlueduckyState::default();
+        st.record_attempt(AttemptRecord {
+            target_mac: "AA:BB:CC:DD:EE:FF".into(),
+            target_name: "Pixel".into(),
+            action: "rickroll".into(),
+            error: None,
+            unix_time: 100,
+        });
+        store.save(&st).unwrap();
+        let loaded = store.load().unwrap().unwrap();
+        assert_eq!(loaded.history.len(), 1);
+        assert_eq!(loaded.history[0].target_name, "Pixel");
+    }
+
+    #[test]
+    fn existing_fields_still_round_trip_unchanged() {
+        // Guards against a regression in this plan's own change: the pre-existing
+        // save/load test already covers this, but this makes the "history is
+        // purely additive" claim explicit and independently checkable.
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path().join("bd2.json"));
+        let st = BlueduckyState {
+            success_count: 7,
+            last_action: Some("rickroll".into()),
+            last_target_mac: Some("AA:BB:CC:DD:EE:FF".into()),
+            last_target_name: Some("Pixel".into()),
+            last_attempt_unix: Some(1234),
+            cycle_index: 3,
+            last_error: None,
+            history: Default::default(),
+        };
+        store.save(&st).unwrap();
+        let loaded = store.load().unwrap().unwrap();
+        assert_eq!(loaded, st);
     }
 }
