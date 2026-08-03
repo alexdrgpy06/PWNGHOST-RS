@@ -11,6 +11,8 @@ pub use mac_addr::MacAddr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod upload_queue;
+
 /// 802.11 encryption types
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "UPPERCASE")]
