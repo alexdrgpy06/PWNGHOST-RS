@@ -17,9 +17,11 @@
 //!
 //! # On-disk format
 //! One tab-separated row per line: `status <TAB> attempts <TAB> last_attempt
-//! <TAB> path <TAB> note`. The `note` field carries server responses, so its
-//! separators are stripped on write -- otherwise a server could corrupt the
-//! codec with a tab in an error message.
+//! <TAB> path <TAB> note`. Both `path` and `note` fields are validated to
+//! reject codec separators: the `note` field carries server responses, so its
+//! separators are stripped on write; the `path` field is rejected on enqueue
+//! since rewriting a filesystem path would just produce a row pointing at a
+//! file that does not exist.
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -165,7 +167,19 @@ impl UploadQueue {
 
     /// Add a path if it is not already tracked. Returns false when it was
     /// already present, so a replayed capture cannot duplicate a row.
+    /// Also returns false if the path is empty or contains codec separators
+    /// (tab, newline, carriage return) -- such paths cannot be safely
+    /// persisted. Rejecting rather than sanitising: rewriting a filesystem
+    /// path would just produce a row pointing at a file that does not exist.
     pub fn enqueue(&mut self, path: &str) -> bool {
+        // A path carrying a codec separator would split into a malformed row
+        // that `load` silently drops -- losing the very capture this queue
+        // exists to preserve. Reject rather than sanitise: rewriting a
+        // filesystem path would just produce a row pointing at a file that
+        // does not exist.
+        if path.is_empty() || path.contains(['\t', '\n', '\r']) {
+            return false;
+        }
         if self.rows.iter().any(|r| r.path == path) {
             return false;
         }
@@ -395,5 +409,29 @@ mod tests {
         q.compact(1_000_000, 3600);
         assert_eq!(q.counts().done, 0);
         assert_eq!(q.counts().pending, 1);
+    }
+
+    #[test]
+    fn enqueue_refuses_a_path_containing_a_codec_separator() {
+        let dir = tempdir().unwrap();
+        let mut q = UploadQueue::empty(&dir.path().join("q.tsv"));
+        assert!(!q.enqueue("/a/we\tird.pcapng"), "tab would split the row");
+        assert!(!q.enqueue("/a/we\nird.pcapng"), "newline would split the row");
+        assert!(!q.enqueue(""), "empty path is dropped by load(), so never accept it");
+        assert_eq!(q.counts().pending, 0);
+    }
+
+    #[test]
+    fn a_rejected_path_does_not_survive_a_persist_load_roundtrip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.tsv");
+        let mut q = UploadQueue::empty(&path);
+        q.enqueue("/a/good.pcapng");
+        q.enqueue("/a/ba\td.pcapng");
+        q.persist().unwrap();
+
+        let loaded = UploadQueue::load(&path).unwrap();
+        assert_eq!(loaded.counts().pending, 1);
+        assert!(loaded.row("/a/good.pcapng").is_some());
     }
 }
