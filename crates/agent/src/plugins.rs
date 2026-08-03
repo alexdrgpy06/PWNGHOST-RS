@@ -1099,4 +1099,48 @@ mod tests {
             "__probe() must run to completion for the queue API to count as wired"
         );
     }
+
+    /// Every built-in plugin must at least parse.
+    ///
+    /// There is no `lua`/`luac` binary on the Windows dev host, so a syntax
+    /// error in a `.lua` file would otherwise go unnoticed until the plugin
+    /// failed to load on the device -- where the only symptom is a plugin
+    /// that silently never runs. `LuaPlugin::new` executes the chunk, which
+    /// is exactly the parse the device would do.
+    #[test]
+    fn every_builtin_plugin_parses() {
+        let mut failures = Vec::new();
+        for &(name, code) in PluginManager::BUILTINS {
+            if let Err(e) = LuaPlugin::new(name, code) {
+                failures.push(format!("{name}: {e}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "built-in plugins failed to parse: {}",
+            failures.join("; ")
+        );
+    }
+
+    /// The plugins that drain the upload queue must define the hook that
+    /// drains it. Uploading from `on_handshake` is the bug this whole feature
+    /// exists to fix, so a plugin losing `on_internet_available` would
+    /// silently stop uploading entirely.
+    #[test]
+    fn upload_plugins_define_on_internet_available() {
+        for name in ["wpa_sec"] {
+            let (_, code) = PluginManager::BUILTINS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("{name} missing from BUILTINS"));
+            let plugin = LuaPlugin::new(name, code).expect("must parse");
+            let hook: Option<mlua::Function> =
+                plugin.lua.globals().get("on_internet_available").ok();
+            assert!(
+                hook.is_some(),
+                "{name} must define on_internet_available -- it is the only \
+                 moment the link is known to be up"
+            );
+        }
+    }
 }
