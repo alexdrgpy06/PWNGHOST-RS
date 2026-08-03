@@ -23,7 +23,7 @@ use anyhow::Result;
 pub fn default_state_path() -> std::path::PathBuf {
     #[cfg(not(windows))]
     {
-        std::path::PathBuf::from("/var/tmp/pwnghost/blueducky.json")
+        std::path::PathBuf::from("/var/lib/pwnghost/blueducky.json")
     }
     #[cfg(windows)]
     {

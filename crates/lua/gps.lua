@@ -14,7 +14,8 @@
 
 local M = { name = "gps", enabled = true }
 
-local FIX_DIR = "/var/tmp/pwnghost"
+-- Durable: last-known-fix is useful across reboots.
+local FIX_DIR = "/var/lib/pwnghost"
 local FIX_PATH = FIX_DIR .. "/gps_fix.json"
 local GPSD_ADDR = "127.0.0.1:2947"
 

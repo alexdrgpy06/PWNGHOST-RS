@@ -10,7 +10,10 @@
 
 local M = { name = "cache", enabled = true }
 
-local CACHE_DIR = "/var/tmp/pwnghost"
+-- Durable: a cache wiped whenever the zram data mount is recreated is a
+-- cache that never hits. Also keeps it out of the 10MB budget shared with
+-- bettercap's pcap staging.
+local CACHE_DIR = "/var/lib/pwnghost/cache"
 local CACHE_PATH = CACHE_DIR .. "/plugin_cache.txt"
 
 local cache = {}

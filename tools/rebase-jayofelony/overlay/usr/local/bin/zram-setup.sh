@@ -58,6 +58,32 @@ if [[ -d "$PERSISTENT_DIR" ]]; then
     rsync -a "$PERSISTENT_DIR/" "$MOUNTPOINT/" 2>/dev/null || true
 fi
 
+# One-time migration: earlier builds kept durable state on the zram mounts,
+# where it was only as safe as the periodic rsync mirror. Copy (never move) so
+# a rollback to an older build still finds the old location. Only runs for the
+# "data" device, since these all lived under the data mount's mirror.
+if [[ "$NAME" == "data" ]]; then
+    for pair in \
+        "/var/lib/pwnghost/data/blueducky.json:/var/lib/pwnghost/blueducky.json" \
+        "/var/lib/pwnghost/data/gps_fix.json:/var/lib/pwnghost/gps_fix.json" \
+        "/var/lib/pwnghost/data/plugin_cache.txt:/var/lib/pwnghost/cache/plugin_cache.txt" \
+        "/var/lib/pwnghost/data/wpa-sec/potfile:/var/lib/pwnghost/wpa-sec/potfile"; do
+        src="${pair%%:*}"
+        dst="${pair##*:}"
+        if [[ -f "$src" && ! -f "$dst" ]]; then
+            mkdir -p "$(dirname "$dst")"
+            cp -a "$src" "$dst" 2>/dev/null || true
+            echo "migrated $src -> $dst"
+        fi
+    done
+    # auto_backup tarballs moved off the 50MB zram LOG mount.
+    if [[ -d /var/lib/pwnghost/log/backups && ! -d /var/lib/pwnghost/backups ]]; then
+        mkdir -p /var/lib/pwnghost/backups
+        cp -a /var/lib/pwnghost/log/backups/. /var/lib/pwnghost/backups/ 2>/dev/null || true
+        echo "migrated /var/lib/pwnghost/log/backups -> /var/lib/pwnghost/backups"
+    fi
+fi
+
 # Set permissions
 chmod 755 "$MOUNTPOINT"
 

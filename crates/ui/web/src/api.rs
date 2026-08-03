@@ -461,7 +461,7 @@ pub async fn reboot_system() -> Json<serde_json::Value> {
 }
 
 /// Blueducky state file (written by `pwnghost-rs blueducky inject`).
-const BLUEDUCKY_STATE_PATH: &str = "/var/tmp/pwnghost/blueducky.json";
+const BLUEDUCKY_STATE_PATH: &str = "/var/lib/pwnghost/blueducky.json";
 
 /// Current blueducky state: success counter, last action/target/time.
 /// Raw JSON passthrough (the web crate doesn't depend on the blueducky
@@ -654,7 +654,7 @@ impl Default for AppState {
             config_path: std::path::PathBuf::from("/etc/pwnghost/config.toml"),
             frame_png: Vec::new(),
             cracked_dir: std::path::PathBuf::from("/var/tmp/pwnghost/pwncrack"),
-            wpa_sec_potfile: std::path::PathBuf::from("/var/tmp/pwnghost/wpa-sec/potfile"),
+            wpa_sec_potfile: std::path::PathBuf::from("/var/lib/pwnghost/wpa-sec/potfile"),
             loot_export_tmp_dir: std::path::PathBuf::from("/etc/pwnghost/export-tmp"),
             webhook_tx: None,
         }

@@ -7,7 +7,10 @@ local M = { name = "auto_backup", enabled = true }
 local CONFIG_PATH = "/etc/pwnghost/config.toml"
 local CONFIG_TARGET = "/etc/pwnghost/config.toml"
 local HANDSHAKES_DIR = "/etc/pwnghost/handshakes"
-local BACKUP_DIR = "/var/log/pwnghost/backups"
+-- /var/log/pwnghost is a 50MB zram (RAM) mount. Tarballs there compete with
+-- the logs for that budget, and a backup that does not survive a power cut
+-- is not a backup.
+local BACKUP_DIR = "/var/lib/pwnghost/backups"
 
 local DEFAULT_INTERVAL = 100
 local DEFAULT_RETENTION = 5
