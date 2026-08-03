@@ -8,6 +8,9 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
+/// Must match `UPLOAD_QUEUE_DIR` in `crates/pwnghost-rs/src/main.rs`.
+const UPLOAD_QUEUE_DIR: &str = "/var/lib/pwnghost/uploads";
+
 /// Plugin API exposed to Lua
 pub struct PluginApi {
     pub agent: Arc<RwLock<AgentRef>>,
@@ -39,7 +42,7 @@ pub struct PeerInfo {
 /// Lua plugin wrapper
 pub struct LuaPlugin {
     name: String,
-    lua: Lua,
+    pub(crate) lua: Lua,
 }
 
 impl LuaPlugin {
@@ -72,12 +75,141 @@ impl LuaPlugin {
         }
         Ok(())
     }
+
+    /// Register the Rust-backed upload-queue API as Lua globals.
+    ///
+    /// Transport stays in Lua (`curl`, which has a working TLS stack on the
+    /// device) while queue *state* stays in Rust, because three consumers --
+    /// the web API, the e-ink screens, and the drain loop -- must read it. A
+    /// Lua-authored format would force all three to reverse-engineer it.
+    ///
+    /// Each call reloads the queue from disk and persists it before
+    /// returning. That is deliberately not the fastest design, but a drain
+    /// runs at most a few times a minute and durability across a power cut at
+    /// any instant matters far more than the syscalls.
+    pub fn register_queue_api(&self, queue_dir: &std::path::Path) -> Result<()> {
+        use pwncore::upload_queue::{queue_path, QueueStatus, UploadQueue};
+
+        fn now_unix() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        }
+
+        let dir = queue_dir.to_path_buf();
+        let claim = self.lua.create_function(
+            move |_, (service, max): (String, usize)| -> mlua::Result<Vec<String>> {
+                let path = queue_path(&dir, &service);
+                let mut queue = UploadQueue::load(&path).map_err(mlua::Error::external)?;
+                let claimed = queue.claim(max, now_unix());
+                if !claimed.is_empty() {
+                    if let Err(e) = queue.persist() {
+                        tracing::warn!("queue_claim persist failed for {}: {}", service, e);
+                    }
+                }
+                Ok(claimed)
+            },
+        )?;
+        self.lua.globals().set("queue_claim", claim)?;
+
+        let dir = queue_dir.to_path_buf();
+        let mark = self.lua.create_function(
+            move |_, (service, path, status, note): (String, String, String, String)| -> mlua::Result<bool> {
+                let Some(status) = QueueStatus::parse(&status) else {
+                    tracing::warn!("queue_mark: unknown status {:?} for {}", status, path);
+                    return Ok(false);
+                };
+                let qpath = queue_path(&dir, &service);
+                let mut queue = UploadQueue::load(&qpath).map_err(mlua::Error::external)?;
+                queue.mark(&path, status, &note);
+                if let Err(e) = queue.persist() {
+                    tracing::warn!("queue_mark persist failed for {}: {}", service, e);
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )?;
+        self.lua.globals().set("queue_mark", mark)?;
+
+        Ok(())
+    }
+
+    /// As [`register_queue_api`](Self::register_queue_api), plus `queue_report` and `queue_progress`.
+    ///
+    /// `queue_report(service, path, http_code, body)` classifies **and** marks
+    /// in one call, so response classification has exactly one tested
+    /// implementation. An earlier draft had Lua re-implement the
+    /// classification rules locally; two copies of a rule that only one side
+    /// tests drift silently, and the drift would show up as uploads
+    /// mysteriously never retrying.
+    ///
+    /// `queue_progress` is how a drain in progress reaches the e-ink panel.
+    ///
+    /// A Lua global alone would not do: the plugin runs inside its own `Lua`,
+    /// and the display lives in the main loop. The shared cell is the channel
+    /// between them. `total == 0` clears it, so the panel returns to normal
+    /// when the drain finishes.
+    pub fn register_queue_api_with_progress(
+        &self,
+        queue_dir: &std::path::Path,
+        progress: pwncore::upload_queue::SyncProgress,
+    ) -> Result<()> {
+        self.register_queue_api(queue_dir)?;
+
+        let cell = progress;
+        let report = self.lua.create_function(
+            move |_, (service, current, total): (String, u32, u32)| -> mlua::Result<()> {
+                if let Ok(mut guard) = cell.lock() {
+                    *guard = if total == 0 {
+                        None
+                    } else {
+                        Some(format!("{service} ({current}/{total})"))
+                    };
+                }
+                Ok(())
+            },
+        )?;
+        self.lua.globals().set("queue_progress", report)?;
+
+        // queue_report: classify + mark in one call, so the classification
+        // rules exist in exactly one place (and one test suite).
+        let dir = queue_dir.to_path_buf();
+        let report_result = self.lua.create_function(
+            move |_, (service, path, http_code, body): (String, String, u16, String)| -> mlua::Result<String> {
+                use pwncore::upload_queue::{
+                    classify_generic_response, classify_wpa_sec_response, queue_path, UploadQueue,
+                };
+                // wpa-sec is the only service with a body sentinel to check;
+                // everything else is classified by status code alone.
+                let status = if service == "wpa-sec" {
+                    classify_wpa_sec_response(http_code, &body)
+                } else {
+                    classify_generic_response(http_code)
+                };
+                let qpath = queue_path(&dir, &service);
+                let mut queue = UploadQueue::load(&qpath).map_err(mlua::Error::external)?;
+                queue.mark(&path, status, &body);
+                if let Err(e) = queue.persist() {
+                    tracing::warn!("queue_report persist failed for {}: {}", service, e);
+                }
+                // Returned so the plugin can count outcomes for its log line.
+                Ok(status.as_str().to_string())
+            },
+        )?;
+        self.lua.globals().set("queue_report", report_result)?;
+
+        Ok(())
+    }
 }
 
 /// Plugin manager
 pub struct PluginManager {
     plugins: HashMap<String, LuaPlugin>,
     plugin_dir: std::path::PathBuf,
+    /// Shared drain-progress cell, handed to every plugin's queue API so the
+    /// e-ink display can read it regardless of which plugin is draining.
+    sync_progress: pwncore::upload_queue::SyncProgress,
 }
 
 impl PluginManager {
@@ -86,7 +218,13 @@ impl PluginManager {
         Self {
             plugins: HashMap::new(),
             plugin_dir: std::path::PathBuf::new(),
+            sync_progress: pwncore::upload_queue::SyncProgress::default(),
         }
+    }
+
+    /// The cell the display reads to show "uploading wpa-sec (2/7)".
+    pub fn sync_progress(&self) -> pwncore::upload_queue::SyncProgress {
+        self.sync_progress.clone()
     }
 
     /// The canonical set of built-in plugins, embedded at compile time.
@@ -135,6 +273,7 @@ impl PluginManager {
         let mut mgr = Self {
             plugins: HashMap::new(),
             plugin_dir: std::path::PathBuf::from(&config.main.custom_plugins),
+            sync_progress: pwncore::upload_queue::SyncProgress::default(),
         };
 
         mgr.load_plugins(&config.plugins).await?;
@@ -162,6 +301,12 @@ impl PluginManager {
 
                     match LuaPlugin::new(key, &code) {
                         Ok(plugin) => {
+                            if let Err(e) = plugin.register_queue_api_with_progress(
+                                std::path::Path::new(UPLOAD_QUEUE_DIR),
+                                self.sync_progress.clone(),
+                            ) {
+                                warn!("Plugin {} queue API registration failed: {}", key, e);
+                            }
                             if let Err(e) = plugin.execute("on_loaded") {
                                 warn!("Plugin {} on_loaded error: {}", key, e);
                             }
@@ -193,6 +338,12 @@ impl PluginManager {
             }
             match LuaPlugin::new(name, code) {
                 Ok(plugin) => {
+                    if let Err(e) = plugin.register_queue_api_with_progress(
+                        std::path::Path::new(UPLOAD_QUEUE_DIR),
+                        self.sync_progress.clone(),
+                    ) {
+                        warn!("Plugin {} queue API registration failed: {}", name, e);
+                    }
                     if let Err(e) = plugin.execute("on_loaded") {
                         warn!("Plugin {} on_loaded error: {}", name, e);
                     }
@@ -681,5 +832,174 @@ mod tests {
     fn last_error_returns_none_for_unknown_plugin() {
         let mgr = PluginManager::new();
         assert_eq!(mgr.last_error("nope"), None);
+    }
+
+    #[test]
+    fn lua_can_claim_and_mark_through_the_registered_globals() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue_dir = dir.path().to_path_buf();
+
+        // Seed a queue the way the capture path would.
+        pwncore::upload_queue::enqueue_for_services(&queue_dir, &["wpa-sec"], "/a/one.pcapng")
+            .unwrap();
+
+        let plugin = LuaPlugin::new(
+            "t",
+            r#"
+            function drain()
+              local claimed = queue_claim("wpa-sec", 10)
+              claimed_count = #claimed
+              first_path = claimed[1]
+              queue_mark("wpa-sec", claimed[1], "done", "hcxpcapngtool ok")
+            end
+            "#,
+        )
+        .unwrap();
+        plugin.register_queue_api(&queue_dir).unwrap();
+        plugin.execute("drain").unwrap();
+
+        let count: i64 = plugin.lua.globals().get("claimed_count").unwrap();
+        assert_eq!(count, 1);
+        let path: String = plugin.lua.globals().get("first_path").unwrap();
+        assert_eq!(path, "/a/one.pcapng");
+
+        let q = pwncore::upload_queue::UploadQueue::load(&queue_dir.join("wpa-sec.tsv")).unwrap();
+        assert_eq!(q.counts().done, 1);
+        assert_eq!(q.counts().pending, 0);
+    }
+
+    #[test]
+    fn lua_queue_mark_with_an_unknown_status_string_is_rejected_not_silently_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue_dir = dir.path().to_path_buf();
+        pwncore::upload_queue::enqueue_for_services(&queue_dir, &["wpa-sec"], "/a/one.pcapng")
+            .unwrap();
+
+        let plugin = LuaPlugin::new(
+            "t",
+            r#"
+            function bad()
+              ok = queue_mark("wpa-sec", "/a/one.pcapng", "banana", "")
+            end
+            "#,
+        )
+        .unwrap();
+        plugin.register_queue_api(&queue_dir).unwrap();
+        plugin.execute("bad").unwrap();
+
+        let ok: bool = plugin.lua.globals().get("ok").unwrap();
+        assert!(!ok);
+
+        let q = pwncore::upload_queue::UploadQueue::load(&queue_dir.join("wpa-sec.tsv")).unwrap();
+        assert_eq!(q.counts().pending, 1);
+    }
+
+    #[test]
+    fn lua_reports_drain_progress_into_the_shared_cell_the_display_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let progress: pwncore::upload_queue::SyncProgress = Default::default();
+
+        let plugin = LuaPlugin::new(
+            "t",
+            r#"
+            function report()
+              queue_progress("wpa-sec", 2, 7)
+            end
+            function finish()
+              queue_progress("wpa-sec", 0, 0)
+            end
+            "#,
+        )
+        .unwrap();
+        plugin
+            .register_queue_api_with_progress(dir.path(), progress.clone())
+            .unwrap();
+
+        plugin.execute("report").unwrap();
+        assert_eq!(
+            progress.lock().unwrap().as_deref(),
+            Some("wpa-sec (2/7)"),
+            "the e-ink drain status comes from here"
+        );
+
+        // total == 0 clears the cell, so the panel returns to normal.
+        plugin.execute("finish").unwrap();
+        assert!(progress.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn queue_report_classifies_in_rust_so_lua_never_reimplements_the_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        pwncore::upload_queue::enqueue_for_services(dir.path(), &["wpa-sec"], "/a/one.pcapng")
+            .unwrap();
+
+        let plugin = LuaPlugin::new(
+            "t",
+            r#"
+            function good()
+              verdict = queue_report("wpa-sec", "/a/one.pcapng", 200,
+                                     "hcxpcapngtool 6.3.1 reading one.pcapng")
+            end
+            "#,
+        )
+        .unwrap();
+        plugin
+            .register_queue_api_with_progress(dir.path(), Default::default())
+            .unwrap();
+        plugin.execute("good").unwrap();
+
+        let verdict: String = plugin.lua.globals().get("verdict").unwrap();
+        assert_eq!(verdict, "done");
+
+        let q = pwncore::upload_queue::UploadQueue::load(&dir.path().join("wpa-sec.tsv")).unwrap();
+        assert_eq!(q.counts().done, 1);
+    }
+
+    #[test]
+    fn queue_report_rejects_a_200_whose_body_lacks_the_wpa_sec_sentinel() {
+        let dir = tempfile::tempdir().unwrap();
+        pwncore::upload_queue::enqueue_for_services(dir.path(), &["wpa-sec"], "/a/one.pcapng")
+            .unwrap();
+
+        let plugin = LuaPlugin::new(
+            "t",
+            r#"
+            function bad()
+              verdict = queue_report("wpa-sec", "/a/one.pcapng", 200, "no valid handshakes")
+            end
+            "#,
+        )
+        .unwrap();
+        plugin
+            .register_queue_api_with_progress(dir.path(), Default::default())
+            .unwrap();
+        plugin.execute("bad").unwrap();
+
+        let verdict: String = plugin.lua.globals().get("verdict").unwrap();
+        assert_eq!(verdict, "rejected", "HTTP 200 alone is not success for wpa-sec");
+    }
+
+    #[test]
+    fn queue_report_uses_code_only_classification_for_non_wpa_sec_services() {
+        let dir = tempfile::tempdir().unwrap();
+        pwncore::upload_queue::enqueue_for_services(dir.path(), &["wigle"], "/a/one.pcapng")
+            .unwrap();
+
+        let plugin = LuaPlugin::new(
+            "t",
+            r#"
+            function go()
+              verdict = queue_report("wigle", "/a/one.pcapng", 200, "irrelevant body")
+            end
+            "#,
+        )
+        .unwrap();
+        plugin
+            .register_queue_api_with_progress(dir.path(), Default::default())
+            .unwrap();
+        plugin.execute("go").unwrap();
+
+        let verdict: String = plugin.lua.globals().get("verdict").unwrap();
+        assert_eq!(verdict, "done");
     }
 }

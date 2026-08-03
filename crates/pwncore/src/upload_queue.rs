@@ -31,6 +31,10 @@ use std::path::{Path, PathBuf};
 const MAX_BACKOFF_SECS: u64 = 3600;
 const BASE_BACKOFF_SECS: u64 = 60;
 
+/// Drain progress, shared between a plugin's Lua state and the main loop's
+/// display. `None` means no drain is running.
+pub type SyncProgress = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueStatus {
     /// Queued, not yet accepted. The only status that is ever retried.
@@ -354,6 +358,46 @@ pub fn enqueue_for_services(dir: &Path, services: &[&str], capture_path: &str) -
     }
 }
 
+/// Classify a wpa-sec upload response.
+///
+/// HTTP 200 alone is **not** success: wpa-sec returns 200 with an error body
+/// when a capture is unusable. The old plugin passed `-o /dev/null`, throwing
+/// the body away, and recorded every 200 as uploaded. Upstream
+/// (`pwnagotchi/plugins/default/wpa-sec.py`) checks that the first line of the
+/// response begins with `hcxpcapngtool`.
+///
+/// A non-200 is a transport/auth problem rather than a verdict on the file,
+/// so it stays `Pending` and is retried under backoff. A 200 with an
+/// unrecognised body is a verdict: the server will never accept this file, so
+/// it becomes `Rejected` and stops consuming retries forever.
+pub fn classify_wpa_sec_response(http_code: u16, body: &str) -> QueueStatus {
+    if http_code != 200 {
+        return QueueStatus::Pending;
+    }
+    let first_line = body.lines().next().unwrap_or("").trim();
+    if first_line.starts_with("hcxpcapngtool") {
+        QueueStatus::Done
+    } else {
+        QueueStatus::Rejected
+    }
+}
+
+/// Classify an upload response for services with no body sentinel.
+///
+/// 2xx is success. 401/403 are operator error (a bad API key) which a later
+/// retry can succeed at once the key is fixed, so they stay `Pending`. Other
+/// 4xx are the server rejecting this specific payload, which retrying an
+/// identical payload cannot fix, so they are `Rejected`. Everything else --
+/// 5xx, and `0` for "curl could not connect at all" -- is transient.
+pub fn classify_generic_response(http_code: u16) -> QueueStatus {
+    match http_code {
+        200..=299 => QueueStatus::Done,
+        401 | 403 => QueueStatus::Pending,
+        400..=499 => QueueStatus::Rejected,
+        _ => QueueStatus::Pending,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +608,50 @@ mod tests {
             let q = UploadQueue::load(&queue_path(dir.path(), service)).unwrap();
             assert_eq!(q.counts().pending, 1, "{service} should have recorded it");
         }
+    }
+
+    #[test]
+    fn wpa_sec_success_is_the_response_body_not_the_http_code() {
+        // wpa-sec returns HTTP 200 with an error body for an unusable capture.
+        // Upstream checks the first line starts with "hcxpcapngtool".
+        assert_eq!(
+            classify_wpa_sec_response(200, "hcxpcapngtool 6.3.1 reading from one.pcapng\nok"),
+            QueueStatus::Done
+        );
+        assert_eq!(
+            classify_wpa_sec_response(200, "no valid handshakes found"),
+            QueueStatus::Rejected
+        );
+        assert_eq!(classify_wpa_sec_response(200, ""), QueueStatus::Rejected);
+    }
+
+    #[test]
+    fn wpa_sec_transport_failure_stays_pending_for_retry() {
+        assert_eq!(classify_wpa_sec_response(0, ""), QueueStatus::Pending);
+        assert_eq!(
+            classify_wpa_sec_response(502, "bad gateway"),
+            QueueStatus::Pending
+        );
+        assert_eq!(
+            classify_wpa_sec_response(401, "unauthorized"),
+            QueueStatus::Pending
+        );
+    }
+
+    #[test]
+    fn generic_upload_response_classification_matches_the_shared_convention() {
+        // Services other than wpa-sec have no body sentinel to check, so a 2xx
+        // is success and everything else is a retryable transport problem.
+        assert_eq!(classify_generic_response(200), QueueStatus::Done);
+        assert_eq!(classify_generic_response(201), QueueStatus::Done);
+        assert_eq!(classify_generic_response(0), QueueStatus::Pending);
+        assert_eq!(classify_generic_response(500), QueueStatus::Pending);
+        // A 4xx that is not auth means the server rejected this payload; retrying
+        // an identical payload cannot change that.
+        assert_eq!(classify_generic_response(400), QueueStatus::Rejected);
+        assert_eq!(classify_generic_response(422), QueueStatus::Rejected);
+        // Auth failures are operator error, fixable without changing the file.
+        assert_eq!(classify_generic_response(401), QueueStatus::Pending);
+        assert_eq!(classify_generic_response(403), QueueStatus::Pending);
     }
 }
