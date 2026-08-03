@@ -291,6 +291,51 @@ impl UploadQueue {
     }
 }
 
+/// Canonical queue file for a service under `dir`.
+pub fn queue_path(dir: &Path, service: &str) -> PathBuf {
+    dir.join(format!("{service}.tsv"))
+}
+
+/// Enqueue one capture into every named service's queue.
+///
+/// Called from the capture path, so once `capture_path` has been validated
+/// it must never propagate a failure that would interrupt capture handling
+/// -- the caller is expected to log a returned `Err`, not treat it as fatal.
+///
+/// `capture_path` is validated once, up front, rather than per-service:
+/// [`UploadQueue::enqueue`] silently returns `false` for both "already
+/// queued" and "malformed path" (it has no logging dependency to report the
+/// latter), so if we let each service call `enqueue` independently a bad
+/// path would silently vanish into every queue with no signal at all. Here
+/// it becomes a single `Err` the capture site can log once.
+pub fn enqueue_for_services(dir: &Path, services: &[&str], capture_path: &str) -> Result<()> {
+    if capture_path.is_empty() {
+        anyhow::bail!("refusing to enqueue an empty capture path");
+    }
+    if capture_path.contains(['\t', '\n', '\r']) {
+        anyhow::bail!(
+            "refusing to enqueue capture path {capture_path:?}: contains a tab/newline/CR, \
+             which would split the on-disk row"
+        );
+    }
+
+    for service in services {
+        let path = queue_path(dir, service);
+        let mut queue = UploadQueue::load(&path).unwrap_or_else(|_| UploadQueue::empty(&path));
+        // Persist when either the row is new, or the file doesn't exist yet
+        // (a fresh flash must get its queue file created even though the row
+        // itself -- from an earlier call with the same path -- is already
+        // present in memory-only form). Already-known plus already-on-disk
+        // means there is nothing new to write.
+        let newly_added = queue.enqueue(capture_path);
+        let file_missing = !path.exists();
+        if newly_added || file_missing {
+            queue.persist()?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +478,38 @@ mod tests {
         let loaded = UploadQueue::load(&path).unwrap();
         assert_eq!(loaded.counts().pending, 1);
         assert!(loaded.row("/a/good.pcapng").is_some());
+    }
+
+    #[test]
+    fn enqueue_all_services_creates_one_queue_file_per_service() {
+        let dir = tempdir().unwrap();
+        enqueue_for_services(dir.path(), &["wpa-sec", "wigle"], "/a/one.pcapng").unwrap();
+        assert!(dir.path().join("wpa-sec.tsv").exists());
+        assert!(dir.path().join("wigle.tsv").exists());
+
+        let q = UploadQueue::load(&dir.path().join("wpa-sec.tsv")).unwrap();
+        assert_eq!(q.counts().pending, 1);
+    }
+
+    #[test]
+    fn enqueue_all_services_is_idempotent_across_calls() {
+        let dir = tempdir().unwrap();
+        enqueue_for_services(dir.path(), &["wpa-sec"], "/a/one.pcapng").unwrap();
+        enqueue_for_services(dir.path(), &["wpa-sec"], "/a/one.pcapng").unwrap();
+        let q = UploadQueue::load(&dir.path().join("wpa-sec.tsv")).unwrap();
+        assert_eq!(q.counts().pending, 1);
+    }
+
+    #[test]
+    fn enqueue_all_services_rejects_a_malformed_path_up_front() {
+        let dir = tempdir().unwrap();
+        // A path with an embedded tab would split into a malformed row that
+        // `load` silently drops -- this must surface as an error at the call
+        // site instead of a silent no-op, so the caller can log it.
+        let err = enqueue_for_services(dir.path(), &["wpa-sec"], "/a/we\tird.pcapng")
+            .expect_err("malformed capture path must be rejected, not silently ignored");
+        assert!(err.to_string().contains("capture path"));
+        // Nothing should have been written for any service.
+        assert!(!dir.path().join("wpa-sec.tsv").exists());
     }
 }

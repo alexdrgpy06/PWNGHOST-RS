@@ -67,6 +67,10 @@ mod sd_notify {
     }
 }
 
+/// Durable upload-queue directory. On the SD card, never the 10 MB zram data
+/// mount -- a queue that does not survive a power cut is not a queue.
+const UPLOAD_QUEUE_DIR: &str = "/var/lib/pwnghost/uploads";
+
 /// Main-loop liveness tracking for the systemd watchdog.
 ///
 /// The watchdog ping used to be just another arm of the main `select!`, which
@@ -1365,6 +1369,46 @@ async fn main() -> anyhow::Result<()> {
                                             hs.bssid
                                         ),
                                     );
+                                }
+
+                                // Enqueue for every upload service that is
+                                // enabled, before the plugin hook runs. The
+                                // device is almost always offline at capture
+                                // time, so the upload itself cannot happen
+                                // here -- but the *record* of what is owed
+                                // must be durable regardless of whether the
+                                // plugin ran or the link was up.
+                                {
+                                    // The Lua plugin is named `wpa_sec`
+                                    // (underscore), but its queue file must be
+                                    // `wpa-sec.tsv` (hyphen) to match the
+                                    // service's own name and the existing
+                                    // `/var/lib/pwnghost/wpa-sec/` directory
+                                    // -- Task 4's Lua globals take the queue
+                                    // name, `"wpa-sec"`.
+                                    let services: Vec<&str> = ["wpa_sec", "wigle", "ohcapi"]
+                                        .iter()
+                                        .filter(|name| {
+                                            config
+                                                .plugins
+                                                .get(**name)
+                                                .map(|p| p.enabled)
+                                                .unwrap_or(false)
+                                        })
+                                        .map(|name| match *name {
+                                            "wpa_sec" => "wpa-sec",
+                                            other => other,
+                                        })
+                                        .collect();
+                                    if !services.is_empty() {
+                                        if let Err(e) = pwncore::upload_queue::enqueue_for_services(
+                                            std::path::Path::new(UPLOAD_QUEUE_DIR),
+                                            &services,
+                                            &hs.pcapng_path,
+                                        ) {
+                                            warn!("upload queue enqueue failed: {}", e);
+                                        }
+                                    }
                                 }
 
                                 if let Err(e) = agent
