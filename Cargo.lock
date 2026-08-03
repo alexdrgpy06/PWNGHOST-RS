@@ -2282,6 +2282,7 @@ dependencies = [
  "pwncore",
  "radio",
  "rl-agent",
+ "rppal",
  "serde",
  "serde_json",
  "tokio",
