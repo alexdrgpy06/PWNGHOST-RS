@@ -25,13 +25,31 @@ else
     echo "ok: empty source did not wipe destination"
 fi
 
+# The happy path is the only assertion here that needs a working rsync, and
+# rsync is absent on the Windows dev host (git-bash ships none). Skip it there
+# rather than installing a stand-in: a fake rsync on PATH would shadow the real
+# one for everything else on the machine, and a guard test that depends on a
+# hand-rolled --delete implementation is testing the stand-in, not the guard.
+# The two assertions that matter -- that sync_dir REFUSES in the destructive
+# cases -- need no rsync at all and always run.
 echo "payload" > "$SRC/potfile"
-sync_dir "$SRC" "$DST" 2>/dev/null
-if [ "$(cat "$DST/potfile")" != "payload" ]; then
-    echo "FAIL: non-empty source did not sync"
-    fails=$((fails + 1))
+if command -v rsync >/dev/null 2>&1; then
+    sync_dir "$SRC" "$DST" 2>/dev/null
+    if [ "$(cat "$DST/potfile")" != "payload" ]; then
+        echo "FAIL: non-empty source did not sync"
+        fails=$((fails + 1))
+    else
+        echo "ok: non-empty source synced"
+    fi
 else
-    echo "ok: non-empty source synced"
+    # Still exercise the guard's decision, just not rsync's copying: sync_dir
+    # must RETURN 0 here (it decided to proceed), even though rsync then no-ops.
+    if sync_dir "$SRC" "$DST" 2>/dev/null; then
+        echo "ok: non-empty source passed the guard (rsync absent, copy not verified)"
+    else
+        echo "FAIL: guard refused a legitimate non-empty source"
+        fails=$((fails + 1))
+    fi
 fi
 
 if [ ! -d "$TMP/missing" ]; then
