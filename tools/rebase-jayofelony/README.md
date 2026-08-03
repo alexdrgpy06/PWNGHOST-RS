@@ -285,3 +285,57 @@ before it. If considering a bullseye-era release (v2.8.x) for its
 different boot behavior, also verify the bettercap/pwngrid/pwnagotchi
 install paths directly -- v2.8.9's pwnagotchi is a system-wide pip
 install, not the isolated venv this script's strip step currently assumes.
+
+## PiSugar S button
+
+Enable it with `[buttons] enabled = true` in `/etc/pwnghost/config.toml`.
+
+**Before it will work, set the PiSugar board's physical "auto power-on" switch
+to OFF.** With it ON, the board holds SCL (BCM GPIO3, the button line) low
+while charging, and the button will appear completely dead with no
+software-diagnosable cause. This is a hardware switch; no configuration can
+compensate for it.
+
+| Gesture | Action |
+|---|---|
+| Single tap | Cycle the e-ink info screens |
+| Double tap | Trigger blueducky inject (no-op unless `[plugins.blueducky]` is enabled) |
+| Hold 3s | Clean shutdown |
+
+BLE injection is on *double* tap on purpose: a stray single tap must never
+transmit.
+
+The image ships `dtparam=i2c_arm=off` so the kernel does not own GPIO3. If you
+later add a real I2C peripheral, move the button to another pin with
+`[buttons] pin`.
+
+If the button misbehaves, disable the watcher without reflashing: pull the SD
+card and add `buttons = off` to `pwnghost.conf` on the FAT boot partition.
+
+**Battery percentage is not available on the PiSugar S series.** Per PiSugar's
+own documentation the S does not support data communication of any kind, so
+there is no chip to query and any reported percentage would be fabricated. The
+`pisugarx` plugin probes once at startup, says so, and then stays silent.
+Boards that do report battery (PiSugar 2 at 0x75, PiSugar 3 at 0x57) are
+detected and read automatically.
+
+## wpa-sec sync
+
+Handshakes are enqueued to `/var/lib/pwnghost/uploads/wpa-sec.tsv` at capture
+time — on the SD card, not the RAM-backed mounts — and uploaded whenever the
+unit next has connectivity. A capture made while roaming is therefore retried
+until it succeeds, rather than being lost the moment the offline upload failed.
+
+Recovered passwords accumulate in `/var/lib/pwnghost/wpa-sec/potfile` and are
+merged, never overwritten, so a credential that later drops off your wpa-sec
+account still survives locally.
+
+Inspect the queue directly:
+
+```sh
+column -t -s "$(printf '\t')" /var/lib/pwnghost/uploads/wpa-sec.tsv
+```
+
+Columns are `status attempts last_attempt path note`. Only `pending` rows are
+retried; `rejected` means wpa-sec parsed the capture and found it unusable, so
+retrying it cannot help.
