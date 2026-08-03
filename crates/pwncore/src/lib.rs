@@ -11,6 +11,7 @@ pub use mac_addr::MacAddr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod potfile;
 pub mod upload_queue;
 
 /// 802.11 encryption types
