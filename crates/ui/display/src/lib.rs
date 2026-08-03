@@ -55,6 +55,19 @@ impl Display {
         driver.init().await
     }
 
+    /// Draw one of the tappable info screens (see [`screens`]).
+    ///
+    /// Separate from `draw_pwnagotchi_frame` rather than a mode flag on it:
+    /// the two share no layout at all, and a screen with no face has no
+    /// business threading `face`/`mood`/`friend` arguments it never uses.
+    pub async fn draw_info_screen(&self, title: &str, rows: &[(String, String)]) -> Result<()> {
+        let mut fb = self.framebuffer.lock().await;
+        fb.fill(0);
+        self.layout
+            .draw_info_screen(&mut fb, self.width, self.height, title, rows)?;
+        Ok(())
+    }
+
     /// Clear display buffer
     pub async fn clear(&self) -> Result<()> {
         let mut fb = self.framebuffer.lock().await;

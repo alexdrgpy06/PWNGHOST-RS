@@ -422,6 +422,50 @@ impl LayoutEngine {
     /// Draw a single line of ASCII text centered horizontally, using
     /// `embedded-graphics`'s built-in font. Not suitable for kaomoji faces
     /// (use [`Self::draw_face_centered`] for those).
+    /// Draw one of the tappable info screens: a title, a divider, then
+    /// `(label, value)` rows.
+    ///
+    /// Plain labelled rows reusing the same TTF helpers as the main frame --
+    /// no new font assets, and legible on a 2.13" panel while walking. Rows
+    /// beyond what fits are dropped rather than drawn off the bottom edge, and
+    /// an over-long value is truncated with an ellipsis rather than wrapped
+    /// (see `truncate_to_width`).
+    pub fn draw_info_screen(
+        &self,
+        buffer: &mut [u8],
+        width: u32,
+        height: u32,
+        title: &str,
+        rows: &[(String, String)],
+    ) -> Result<()> {
+        let mut fb = FrameBuffer::new(buffer, width, height);
+        let line_style = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
+
+        let margin = 2i32;
+        draw_ttf_line(&mut fb, title, margin, 0, UI_TEXT_PX, TtfStyle::Bold);
+
+        let divider_y = INFO_ROW_HEIGHT;
+        draw_horizontal_divider(&mut fb, width, divider_y, line_style);
+
+        let mut y = divider_y + 3;
+        for (label, value) in rows {
+            // Stop before drawing past the bottom edge.
+            if y + INFO_ROW_HEIGHT > height as i32 {
+                break;
+            }
+            let label_text = format!("{label} ");
+            let label_w: i32 = label_text
+                .chars()
+                .map(|c| ttf::advance_of(TtfStyle::Bold, c, UI_TEXT_PX))
+                .sum();
+            let avail = width as i32 - margin - label_w;
+            let value = truncate_to_width(value, avail);
+            draw_labeled_value_ttf(&mut fb, &label_text, &value, margin, y);
+            y += INFO_ROW_HEIGHT;
+        }
+        Ok(())
+    }
+
     pub fn draw_text_centered(
         &self,
         buffer: &mut [u8],
@@ -514,6 +558,36 @@ fn draw_line(
 /// `FONT_6X10`, whose glyphs are exactly 6px wide, so the value's x
 /// position can be computed directly from the label's length instead of
 /// needing a text-measurement API.
+/// Vertical distance between rows on an info screen. `UI_TEXT_PX` is the glyph
+/// height; a few px of leading keeps rows from touching on the panel.
+const INFO_ROW_HEIGHT: i32 = UI_TEXT_PX as i32 + 4;
+
+/// Truncate `s` so it fits in `max_px`, appending an ellipsis when it does not.
+///
+/// Wrapping is deliberately not an option: a 2.13" panel has ~6 usable rows, so
+/// a wrapped value would push later rows off-screen entirely. A visibly
+/// truncated value is far better than a silently missing row.
+fn truncate_to_width(s: &str, max_px: i32) -> String {
+    let measure =
+        |t: &str| -> i32 { t.chars().map(|c| ttf::advance_of(TtfStyle::Bold, c, UI_TEXT_PX)).sum() };
+    if measure(s) <= max_px {
+        return s.to_string();
+    }
+    let budget = (max_px - measure("...")).max(0);
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in s.chars() {
+        let w = ttf::advance_of(TtfStyle::Bold, ch, UI_TEXT_PX);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push_str("...");
+    out
+}
+
 fn draw_labeled_value_ttf(fb: &mut FrameBuffer<'_>, label: &str, value: &str, x: i32, y: i32) {
     // Both parts bold: our unhinted rasterizer drops the ~1px stems of Regular
     // glyphs at this size, so bold (thicker stems that survive thresholding)

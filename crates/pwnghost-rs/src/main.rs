@@ -71,6 +71,8 @@ mod sd_notify {
 /// Durable upload-queue directory. On the SD card, never the 10 MB zram data
 /// mount -- a queue that does not survive a power cut is not a queue.
 const UPLOAD_QUEUE_DIR: &str = "/var/lib/pwnghost/uploads";
+/// Merged wpa-sec cracked-credential store (see `pwncore::potfile`).
+const WPA_SEC_POTFILE: &str = "/var/lib/pwnghost/wpa-sec/potfile";
 
 /// Main-loop liveness tracking for the systemd watchdog.
 ///
@@ -494,16 +496,122 @@ fn action_for(event: buttons::ButtonEvent) -> ButtonAction {
     }
 }
 
+/// Build the labelled rows for one info screen.
+///
+/// `Screen::Face` returns `None`: it is drawn by the main frame renderer, not
+/// here, and the two share no layout.
+fn info_screen_rows(
+    screen: ui::display::screens::Screen,
+    agent: &agent::Agent,
+) -> Option<(&'static str, Vec<(String, String)>)> {
+    use ui::display::screens::Screen;
+    match screen {
+        Screen::Face => None,
+        Screen::Session => Some((
+            "SESSION",
+            vec![
+                ("UP".into(), format_uptime(agent.start.elapsed().as_secs())),
+                ("APS".into(), agent.aps_count().to_string()),
+                (
+                    "TEMP".into(),
+                    read_cpu_temp()
+                        .map(|c| format!("{c:.0}C"))
+                        .unwrap_or_else(|| "--".into()),
+                ),
+                ("RAM".into(), {
+                    let (used, total) = read_ram_usage_mb();
+                    format!("{used}/{total}MB")
+                }),
+            ],
+        )),
+        Screen::Network => Some((
+            "NETWORK",
+            vec![
+                ("WLAN".into(), iface_addr("wlan0").unwrap_or("--".into())),
+                ("USB".into(), iface_addr("usb0").unwrap_or("--".into())),
+            ],
+        )),
+        Screen::WpaSec => {
+            let qpath = pwncore::upload_queue::queue_path(
+                std::path::Path::new(UPLOAD_QUEUE_DIR),
+                "wpa-sec",
+            );
+            // A read failure here is cosmetic -- show dashes rather than
+            // refusing to draw the screen at all.
+            let counts = pwncore::upload_queue::UploadQueue::load(&qpath)
+                .map(|q| q.counts())
+                .unwrap_or_default();
+            let pot = pwncore::potfile::Potfile::load(std::path::Path::new(WPA_SEC_POTFILE)).ok();
+            let latest = pot
+                .as_ref()
+                .and_then(|p| p.latest())
+                .map(|e| format!("{} {}", e.ssid, e.password))
+                .unwrap_or_else(|| "none yet".into());
+            let cracked = pot.as_ref().map(|p| p.entries().len()).unwrap_or(0);
+            Some((
+                "WPA-SEC",
+                vec![
+                    ("QUEUE".into(), format!("{} pending", counts.pending)),
+                    (
+                        "SENT".into(),
+                        format!("{} ok {} rej", counts.done, counts.rejected),
+                    ),
+                    ("CRACKED".into(), cracked.to_string()),
+                    ("LATEST".into(), latest),
+                ],
+            ))
+        }
+    }
+}
+
+/// First IPv4 address of an interface, for the network screen.
+fn iface_addr(name: &str) -> Option<String> {
+    let out = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", name])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace()
+        .skip_while(|t| *t != "inet")
+        .nth(1)
+        .map(|cidr| cidr.split('/').next().unwrap_or(cidr).to_string())
+}
+
+/// Draw one info screen and push it to the panel. `Screen::Face` is a no-op
+/// here; the main display tick redraws the face.
+async fn render_info_screen(
+    display: &ui::display::Display,
+    screen: ui::display::screens::Screen,
+    agent: &agent::Agent,
+) {
+    let Some((title, rows)) = info_screen_rows(screen, agent) else {
+        return;
+    };
+    if let Err(e) = display.draw_info_screen(title, &rows).await {
+        warn!("info screen render failed: {}", e);
+        return;
+    }
+    // Full refresh, not partial: an info screen replaces the face entirely,
+    // and a partial update would ghost the old frame underneath it.
+    if let Err(e) = display.update(false).await {
+        warn!("info screen update failed: {}", e);
+    }
+}
+
 /// Run the action bound to a button gesture.
 async fn handle_button_event(
     event: buttons::ButtonEvent,
     screen_state: &mut ui::display::screens::ScreenState,
+    display: &Option<ui::display::Display>,
     agent: &agent::Agent,
 ) {
     match action_for(event) {
         ButtonAction::CycleScreen => {
             let screen = screen_state.advance(agent.start.elapsed());
             info!("button: screen -> {:?}", screen);
+            if let Some(d) = display {
+                render_info_screen(d, screen, agent).await;
+            }
         }
         ButtonAction::BlueduckyInject => {
             // Self-gating: the CLI checks `[plugins.blueducky].enabled`
@@ -1418,7 +1526,7 @@ async fn main() -> anyhow::Result<()> {
                     None => std::future::pending().await,
                 }
             } => {
-                handle_button_event(event, &mut screen_state, &agent).await;
+                handle_button_event(event, &mut screen_state, &display, &agent).await;
             }
             _ = bettercap_poll_interval.tick() => {
                 heartbeat.enter(liveness::Arm::BettercapPoll);
@@ -2112,6 +2220,19 @@ async fn main() -> anyhow::Result<()> {
                             warn!("Plugin on_internet_available error: {}", e);
                         }
                     }
+                }
+
+                // An untouched info screen falls back to the face, so the panel
+                // is never left parked on stale data.
+                if let Some(screen) = screen_state.poll_auto_return(agent.start.elapsed()) {
+                    info!("button: idle, screen -> {:?}", screen);
+                }
+
+                // Only redraw the face when the face is what's showing. Without
+                // this guard the next status change would silently stomp an
+                // info screen the operator is still reading.
+                if screen_state.current() != ui::display::screens::Screen::Face {
+                    continue;
                 }
 
                 if let Some(ref d) = display {

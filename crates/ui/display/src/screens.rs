@@ -147,3 +147,74 @@ mod tests {
         assert_eq!(st.poll_auto_return(s(999)), None);
     }
 }
+
+#[cfg(test)]
+mod render_tests {
+    use crate::layout::{LayoutConfig, LayoutEngine};
+
+    /// Count set pixels in a 1bpp framebuffer.
+    fn ink(fb: &[u8]) -> u32 {
+        fb.iter().map(|b| b.count_ones()).sum()
+    }
+
+    #[test]
+    fn an_info_screen_actually_draws_something() {
+        // Guards the whole point of the feature: a tap must change the panel.
+        // Without this, a no-op renderer would look identical to a working one
+        // in every other test.
+        let (w, h) = (250u32, 122u32);
+        let mut fb = vec![0u8; (w * h / 8) as usize];
+        let layout = LayoutEngine::new(LayoutConfig::default());
+        let rows = vec![
+            ("QUEUE".to_string(), "3 pending".to_string()),
+            ("CRACKED".to_string(), "7".to_string()),
+        ];
+        layout
+            .draw_info_screen(&mut fb, w, h, "WPA-SEC", &rows)
+            .unwrap();
+        assert!(ink(&fb) > 100, "expected rendered text, got {} px", ink(&fb));
+    }
+
+    #[test]
+    fn an_over_long_value_is_truncated_rather_than_overflowing_the_panel() {
+        let (w, h) = (250u32, 122u32);
+        let mut long = vec![0u8; (w * h / 8) as usize];
+        let mut short = vec![0u8; (w * h / 8) as usize];
+        let layout = LayoutEngine::new(LayoutConfig::default());
+
+        layout
+            .draw_info_screen(
+                &mut long,
+                w,
+                h,
+                "T",
+                &[("X".to_string(), "M".repeat(400))],
+            )
+            .unwrap();
+        layout
+            .draw_info_screen(&mut short, w, h, "T", &[("X".to_string(), "M".repeat(20))])
+            .unwrap();
+
+        // A 400-char value must not render 20x the ink of a 20-char one: it is
+        // clipped to the panel width, not wrapped down the screen.
+        assert!(
+            ink(&long) < ink(&short) * 3,
+            "long={} short={} -- value was not truncated",
+            ink(&long),
+            ink(&short)
+        );
+    }
+
+    #[test]
+    fn rows_beyond_the_panel_height_are_dropped_not_drawn_off_the_edge() {
+        let (w, h) = (250u32, 122u32);
+        let mut many = vec![0u8; (w * h / 8) as usize];
+        let layout = LayoutEngine::new(LayoutConfig::default());
+        let rows: Vec<(String, String)> = (0..50)
+            .map(|i| (format!("R{i}"), format!("v{i}")))
+            .collect();
+        // Must not panic or write out of bounds.
+        layout.draw_info_screen(&mut many, w, h, "MANY", &rows).unwrap();
+        assert!(ink(&many) > 0);
+    }
+}
