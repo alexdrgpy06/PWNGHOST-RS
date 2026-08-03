@@ -461,6 +461,85 @@ async fn check_internet() -> bool {
     }
 }
 
+/// Decides when to fire the `on_internet_available` plugin hook.
+///
+/// This was previously a bare rising-edge check (`online && !was_online`)
+/// living inside the display branch of the main loop. Two consequences: a
+/// headless unit never fired the hook at all, and a unit that booted online
+/// and stayed online fired it exactly once per session -- so every handshake
+/// captured after that moment was never drained. Plugins that drain a backlog
+/// need the hook on a cadence, not on a transition.
+#[derive(Debug, Default)]
+struct InternetTrigger {
+    last_fired: Option<u64>,
+    was_online: bool,
+}
+
+/// How often the hook fires while connectivity persists.
+const INTERNET_HOOK_CADENCE_SECS: u64 = 60;
+
+impl InternetTrigger {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// `now_secs` is monotonic seconds since process start.
+    fn should_fire(&mut self, online: bool, now_secs: u64) -> bool {
+        if !online {
+            self.was_online = false;
+            return false;
+        }
+        // Regaining connectivity fires immediately rather than waiting out the
+        // remaining cadence -- the backlog has been accumulating while offline.
+        let regained = !self.was_online;
+        self.was_online = true;
+        let due = match self.last_fired {
+            None => true,
+            Some(last) => regained || now_secs.saturating_sub(last) >= INTERNET_HOOK_CADENCE_SECS,
+        };
+        if due {
+            self.last_fired = Some(now_secs);
+        }
+        due
+    }
+}
+
+#[cfg(test)]
+mod internet_trigger_tests {
+    use super::*;
+
+    #[test]
+    fn hook_fires_on_first_online_check() {
+        let mut state = InternetTrigger::new();
+        assert!(state.should_fire(true, 0));
+    }
+
+    #[test]
+    fn hook_keeps_firing_while_online_at_the_configured_cadence() {
+        let mut state = InternetTrigger::new();
+        assert!(state.should_fire(true, 0));
+        assert!(!state.should_fire(true, 30), "too soon");
+        // The case the old rising-edge gate never handled, and the reason
+        // sustained connectivity drained nothing.
+        assert!(state.should_fire(true, 60));
+    }
+
+    #[test]
+    fn hook_never_fires_while_offline() {
+        let mut state = InternetTrigger::new();
+        assert!(!state.should_fire(false, 0));
+        assert!(!state.should_fire(false, 10_000));
+    }
+
+    #[test]
+    fn going_offline_then_online_fires_immediately_rather_than_waiting_out_the_cadence() {
+        let mut state = InternetTrigger::new();
+        assert!(state.should_fire(true, 0));
+        assert!(!state.should_fire(false, 10));
+        assert!(state.should_fire(true, 20));
+    }
+}
+
 /// CPU temperature in Celsius from the kernel thermal zone (Linux/Pi). Returns
 /// `None` off-device (e.g. the Windows dev host) or if the sysfs node is
 /// absent -- the info band then just omits the temp. Cheap: one small file
@@ -1100,6 +1179,7 @@ async fn main() -> anyhow::Result<()> {
     let mut last_display = DisplaySnap::default();
     let mut display_force = 0u32;
     let mut was_online = false;
+    let mut internet_trigger = InternetTrigger::new();
     let mut previous_peers: Vec<(String, String)> = Vec::new();
 
     // Main-loop liveness, pinged to systemd from a dedicated task below rather
@@ -1832,21 +1912,33 @@ async fn main() -> anyhow::Result<()> {
                 // uptime clock and current stats visibly move every
                 // second instead of only when the (much slower) agent
                 // tick happens to fire.
-                if let Some(ref d) = display {
-                    display_tick = display_tick.wrapping_add(1);
+                // Advanced outside the `display` guard below: a headless unit
+                // still has to reach the connectivity check, and gating the
+                // counter on the display meant `display_tick % 30` never became
+                // true without a panel. Every other use of this counter lives
+                // inside the display branch, so hoisting it changes nothing there.
+                display_tick = display_tick.wrapping_add(1);
 
-                    // Internet connectivity check every 30 ticks
-                    if display_tick % 30 == 0 {
-                        let online = check_internet().await;
-                        if online && !was_online {
-                            info!("Internet available");
-                            if let Err(e) = agent.plugins.on_internet_available().await {
-                                warn!("Plugin on_internet_available error: {}", e);
-                            }
-                        }
-                        was_online = online;
+                // Connectivity check, deliberately OUTSIDE the `display` guard:
+                // a headless unit still has to drain its upload backlog.
+                if display_tick % 30 == 0 {
+                    let online = check_internet().await;
+                    if online && !was_online {
+                        info!("Internet available");
                     }
+                    was_online = online;
+                    // Fires on a cadence while online, not merely on the rising
+                    // edge. A unit that boots online and stays online used to
+                    // fire this exactly once per session, so every handshake
+                    // captured afterwards was never drained.
+                    if internet_trigger.should_fire(online, agent.start.elapsed().as_secs()) {
+                        if let Err(e) = agent.plugins.on_internet_available().await {
+                            warn!("Plugin on_internet_available error: {}", e);
+                        }
+                    }
+                }
 
+                if let Some(ref d) = display {
                     // NOTE: no per-tick status "muttering" here. Re-rolling the
                     // phrase every second forced a panel refresh every second
                     // (the "looping too hard on looking around" the stock unit
