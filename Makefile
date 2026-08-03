@@ -1,6 +1,6 @@
 # PWNGHOST-RS Makefile
 
-.PHONY: build image test clean
+.PHONY: build image binfmt test clean
 
 # Default target
 all: build
@@ -29,14 +29,34 @@ test-armv6:
 test-armv7:
 	cargo test --target armv7-unknown-linux-gnueabihf --workspace
 
+# Register qemu binfmt_misc handlers so the ARM chroot can execute.
+#
+# pi-gen builds an ARM rootfs on an x86 host, so every binary it runs inside
+# the chroot needs qemu-user + binfmt_misc. `-p yes` sets the persistent (F)
+# flag, which is what makes the registration survive into a *different mount
+# namespace* -- and a fresh `docker run` is exactly that. This mirrors what
+# .github/workflows/release.yml and rebase-jayofelony.yml already do; without
+# it, build.sh dies at `arch-test` with "Module binfmt_misc not loaded in
+# host". GitHub runners get this from docker/setup-qemu-action; locally you
+# need this target.
+binfmt:
+	docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
+
 # Build SD card image (requires Docker and pi-gen)
-image:
+#
+# The container mounts binfmt_misc itself before build.sh: registering the
+# handlers on the host (see the `binfmt` target) puts them in the kernel, but
+# `arch-test` still has to be able to *read* /proc/sys/fs/binfmt_misc from
+# inside the container to detect them. Verified on Docker Desktop/WSL2, where
+# neither the registration nor the mount is present by default.
+image: binfmt
 	docker build -t pwnghost-rs-builder -f Dockerfile.builder .
+	mkdir -p build
 	docker run --rm --privileged \
 		-v $(PWD)/pi-gen:/pi-gen \
 		-v $(PWD)/build:/build \
 		pwnghost-rs-builder \
-		/bin/bash -c "cd /pi-gen && ./build.sh"
+		/bin/bash -c "mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true; cd /pi-gen && ./build.sh"
 
 # Build image locally (requires pi-gen dependencies)
 image-local:
@@ -105,7 +125,8 @@ help:
 	@echo "  build-armv6  - Cross-compile for Pi Zero W (ARMv6)"
 	@echo "  build-armv7  - Cross-compile for Pi Zero 2W (ARMv7)"
 	@echo "  test         - Run all tests"
-	@echo "  image        - Build SD card image (requires Docker)"
+	@echo "  binfmt       - Register qemu binfmt handlers (needed once per Docker restart)"
+	@echo "  image        - Build SD card image (requires Docker; runs binfmt first)"
 	@echo "  image-local  - Build SD card image locally"
 	@echo "  fmt          - Check formatting"
 	@echo "  clippy       - Run clippy lints"
