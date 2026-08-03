@@ -25,6 +25,9 @@ radio = { path = "../radio" }
 blueducky = { path = "../blueducky" }
 rl-agent = { path = "../rl-agent" }
 ui = { path = "../ui" }
+# GPIO for the PiSugar S button. Already in Cargo.lock via fw-patcher, so this
+# adds no new transitive dependency -- only a direct declaration.
+rppal = { version = "0.22", optional = true }
 
 [build-dependencies]
 anyhow = { workspace = true }
@@ -35,7 +38,7 @@ default = []
 # Without this feature, `fw_patcher::gpio::power_cycle_wl_reg_on()` is a stub
 # that logs a warning and returns an error, so the healer's PowerCycleGpio
 # action always compiles and degrades gracefully.
-linux-gpio = ["fw-patcher/linux-gpio"]
+linux-gpio = ["fw-patcher/linux-gpio", "dep:rppal"]
 # Enables real SPI/GPIO e-ink display output (see crates/ui/display). Without
 # this feature, the display driver falls back to a no-op/logging backend --
 # real hardware never receives any framebuffer writes.

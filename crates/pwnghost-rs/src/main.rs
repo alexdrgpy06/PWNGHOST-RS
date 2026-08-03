@@ -17,6 +17,7 @@ use ui::web::api::WebhookRequest;
 use ui::web::WebServer;
 
 mod bootcfg;
+mod buttons;
 mod pwngrid;
 
 /// Minimal `sd_notify(3)` client.

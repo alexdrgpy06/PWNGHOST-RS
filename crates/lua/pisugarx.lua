@@ -1,28 +1,41 @@
--- pisugarx plugin: PiSugar battery monitoring
--- Hooks are optional globals invoked by the agent's plugin manager.
--- Available globals when a hook runs: `epoch` (number), `status_json` (string).
+-- pisugarx plugin: PiSugar battery telemetry, where the board supports it.
 --
--- Targets PiSugar 3, I2C address 0x57 (confirmed: PiSugar's own I2C
--- datasheet, github.com/PiSugar/PiSugar/wiki/PiSugar-3-I2C-Datasheet).
--- Register 0x2A is the calculated battery percentage, 0-100, single byte,
--- read-only (confirmed by the same datasheet).
--- Register 0x02 bit 7 ("power supply") reflects whether external power is
--- connected, which we use as a charging proxy -- PiSugar's own public docs
--- disagree with themselves on whether this is bit 7 or bit 6, so treat the
--- charging flag as best-effort, not authoritative. PiSugar 3 does not
--- expose a separate "is actually charging vs. fully charged" bit here, so
--- "power connected" is the closest we get without vendor tooling.
+-- # What this can and cannot do
+-- PiSugar's own documentation for the S series states plainly that it "does
+-- not support data communication": no I2C address, no fuel-gauge chip, no
+-- telemetry of any kind. On a PiSugar S or S Plus, battery percentage is
+-- simply not obtainable in software, and any plugin reporting one would be
+-- fabricating it. The S is also indistinguishable from "no board attached"
+-- over I2C -- because it has no I2C -- so the message below says so honestly
+-- rather than claiming a detection it cannot make.
+--
+-- PiSugar 2 (0x75, IP5209/IP5312) and PiSugar 3 (0x57) do answer, and are
+-- read normally.
+--
+-- # Why detection is one-shot
+-- The previous version probed every epoch and wrote a failure line to stderr
+-- every epoch. On an S board -- which can never respond -- that meant
+-- unbounded log growth into a 50MB RAM-backed mount, forever, plus pointless
+-- I2C traffic on a bus the button shares.
 
 local M = { name = "pisugarx", enabled = true }
 
 local I2C_BUS = 1
-local I2C_ADDR = "0x57"
-local REG_BATTERY_PCT = "0x2A"
-local REG_POWER_STATUS = "0x02"
-local POWER_SUPPLY_BIT = 0x80 -- bit 7, best-effort (see note above)
 
+-- PiSugar 3: battery percentage at 0x2A, power status at 0x02 (bit 7 =
+-- external power connected). Confirmed against PiSugar's own I2C datasheet.
+-- PiSugar 2: IP5209-class gauge at 0x75. That register is taken from the
+-- IP5209 documentation and is UNVERIFIED on hardware -- it sits behind a
+-- successful probe of 0x75, so a wrong constant cannot affect an S or a 3.
+local BOARDS = {
+  { name = "PiSugar 3", addr = "0x57", pct_reg = "0x2A", status_reg = "0x02" },
+  { name = "PiSugar 2", addr = "0x75", pct_reg = "0xA4", status_reg = "0x02" },
+}
+local POWER_SUPPLY_BIT = 0x80
+
+local detected = nil      -- board table once found
+local detect_done = false -- true after the one-shot probe, found or not
 local i2cget_path = nil
-local disabled_logged = false
 
 local function detect_i2cget()
   local p = io.popen("command -v i2cget 2>/dev/null")
@@ -32,25 +45,20 @@ local function detect_i2cget()
   local out = p:read("*a")
   p:close()
   out = out and out:gsub("%s+$", "") or ""
-  if out == "" then
-    return nil
-  end
-  return out
+  return out ~= "" and out or nil
 end
 
-local function read_byte(reg)
-  local cmd = string.format("i2cget -y %d %s %s 2>/dev/null", I2C_BUS, I2C_ADDR, reg)
+local function read_byte(addr, reg)
+  local cmd = string.format("i2cget -y %d %s %s 2>/dev/null", I2C_BUS, addr, reg)
   local p = io.popen(cmd)
   if not p then
     return nil
   end
   local out = p:read("*a")
   p:close()
-  -- `tonumber(nil, 16)` errors (a base argument requires a real string),
-  -- so the no-match case (device not responding, wrong address, etc. --
-  -- confirmed on real hardware without a PiSugar attached: i2cget runs
-  -- but returns nothing usable) must be checked before calling tonumber,
-  -- not fall through into it.
+  -- `tonumber(nil, 16)` errors (a base argument requires a real string), so
+  -- the no-match case -- device not responding, wrong address -- must be
+  -- checked before calling it, not fall through into it.
   local hex = (out or ""):match("0x(%x+)")
   if not hex then
     return nil
@@ -59,45 +67,58 @@ local function read_byte(reg)
 end
 
 function on_ready()
+  detect_done = true
   i2cget_path = detect_i2cget()
   if not i2cget_path then
-    io.stderr:write("[pisugarx] i2cget not found on PATH, disabling (no-op)\n")
-  else
-    io.stderr:write(string.format(
-      "[pisugarx] using i2cget at %s, querying PiSugar 3 @ %s\n",
-      i2cget_path, I2C_ADDR
-    ))
+    io.stderr:write("[pisugarx] i2cget not found on PATH; no battery telemetry\n")
+    return true
   end
+
+  for _, board in ipairs(BOARDS) do
+    if read_byte(board.addr, board.pct_reg) ~= nil then
+      detected = board
+      io.stderr:write(string.format(
+        "[pisugarx] detected %s at %s, reporting battery each epoch\n",
+        board.name, board.addr))
+      return true
+    end
+  end
+
+  io.stderr:write(
+    "[pisugarx] PiSugar S series or no board detected: no battery telemetry " ..
+    "available (the S series has no I2C at all). Going quiet.\n")
   return true
 end
 
 function on_epoch()
-  if not i2cget_path then
-    if not disabled_logged then
-      io.stderr:write("[pisugarx] disabled, i2cget unavailable\n")
-      disabled_logged = true
+  -- No board: no probe, no log line, ever again. That is the whole point --
+  -- the old version did both, every epoch, on hardware that cannot answer.
+  if not detected then
+    if not detect_done then
+      on_ready()
     end
     return true
   end
 
-  local percent = read_byte(REG_BATTERY_PCT)
-  local status = read_byte(REG_POWER_STATUS)
-
+  local percent = read_byte(detected.addr, detected.pct_reg)
   if percent == nil then
-    io.stderr:write("[pisugarx] battery read failed this epoch (device not responding?)\n")
     return true
   end
+  local status = read_byte(detected.addr, detected.status_reg)
+  local charging_str = "unknown"
+  if status then
+    charging_str = ((status & POWER_SUPPLY_BIT) ~= 0) and "yes" or "no"
+  end
 
-  local charging = status and (status & POWER_SUPPLY_BIT) ~= 0
-  local charging_str = status and (charging and "yes" or "no") or "unknown"
+  -- Exposed for the display/web layers.
+  battery_percent = percent
+  battery_charging = charging_str
 
   io.stderr:write(string.format(
-    "[pisugarx] battery=%d%% charging=%s\n", percent, charging_str
-  ))
+    "[pisugarx] battery=%d%% charging=%s\n", percent, charging_str))
   return true
 end
 
--- Called when the plugin is first loaded.
 function on_loaded()
   return true
 end

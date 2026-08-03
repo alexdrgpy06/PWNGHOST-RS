@@ -28,6 +28,9 @@ pub struct PwnConfig {
 
     #[serde(default)]
     pub plugins: HashMap<String, PluginConfig>,
+
+    #[serde(default)]
+    pub buttons: ButtonsConfig,
 }
 
 impl Default for PwnConfig {
@@ -40,6 +43,63 @@ impl Default for PwnConfig {
             fs: FsConfig::default(),
             agent: AgentConfig::default(),
             plugins: default_plugins(),
+            buttons: ButtonsConfig::default(),
+        }
+    }
+}
+
+/// Physical button input (the PiSugar S battery module's button, or any
+/// momentary active-low button on a spare GPIO).
+///
+/// This is a top-level section rather than a plugin because the Rust watcher
+/// owns it now: a gesture has to reach the display and the agent in-process,
+/// which the previous detached shell loop could never do.
+///
+/// # Hardware prerequisite with no software fallback
+/// On a PiSugar S the button shares BCM GPIO3 with I2C1 SCL, and the board's
+/// physical **auto power-on switch must be OFF**. With it ON, SCL is held low
+/// while charging and the button will appear broken with no diagnosable
+/// software cause. That is a switch on the board; nothing here can compensate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ButtonsConfig {
+    /// Off by default: requires hardware most units do not have.
+    #[serde(default)]
+    pub enabled: bool,
+    /// BCM pin. 3 is the PiSugar S button line.
+    #[serde(default = "default_button_pin")]
+    pub pin: u8,
+    /// Hold at least this long to trigger shutdown.
+    #[serde(default = "default_long_press_secs")]
+    pub long_press_secs: u64,
+    /// A second press within this many ms is a double tap.
+    #[serde(default = "default_double_tap_ms")]
+    pub double_tap_ms: u64,
+    /// Hardware debounce window handed to rppal.
+    #[serde(default = "default_debounce_ms")]
+    pub debounce_ms: u64,
+}
+
+fn default_button_pin() -> u8 {
+    3
+}
+fn default_long_press_secs() -> u64 {
+    3
+}
+fn default_double_tap_ms() -> u64 {
+    400
+}
+fn default_debounce_ms() -> u64 {
+    30
+}
+
+impl Default for ButtonsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pin: default_button_pin(),
+            long_press_secs: default_long_press_secs(),
+            double_tap_ms: default_double_tap_ms(),
+            debounce_ms: default_debounce_ms(),
         }
     }
 }
@@ -121,7 +181,7 @@ fn default_plugins() -> HashMap<String, PluginConfig> {
     // Opt-in: either uploads to a third-party service and needs a
     // credential the user hasn't set yet (wpa_sec, wigle, ohcapi), or
     // depends on optional hardware/tooling not every install has
-    // (bt_tether, gpio_buttons, gps, memtemp, pisugarx, ups_lite), or is
+    // (bt_tether, gps, memtemp, pisugarx, ups_lite), or is
     // otherwise not something every user wants running
     // by default (logtail, session_stats). **Previously this
     // whole function set every plugin to `enabled: true` unconditionally,
@@ -171,19 +231,6 @@ fn default_plugins() -> HashMap<String, PluginConfig> {
         PluginConfig {
             enabled: false,
             options: blueducky_options,
-        },
-    );
-    // gpio_buttons: opt-in (needs a physical button wired up), with the
-    // PiSugar S button's GPIO3 as the default pin -- see gpio_buttons.lua's
-    // doc comment for the hardware caveat (shares I2C1 SCL).
-    let mut gpio_buttons_options = HashMap::new();
-    gpio_buttons_options.insert("pin".to_string(), serde_json::Value::from(3));
-    gpio_buttons_options.insert("long_press_secs".to_string(), serde_json::Value::from(3));
-    plugins.insert(
-        "gpio_buttons".to_string(),
-        PluginConfig {
-            enabled: false,
-            options: gpio_buttons_options,
         },
     );
     plugins
@@ -1045,7 +1092,6 @@ mod tests {
             "ohcapi",
             "bt_tether",
             "blueducky",
-            "gpio_buttons",
             "gps",
             "pisugarx",
             "ups_lite",
@@ -1058,10 +1104,24 @@ mod tests {
     }
 
     #[test]
-    fn test_default_gpio_buttons_targets_pisugar_s_button() {
-        let config = PwnConfig::default();
-        let opts = &config.plugins["gpio_buttons"].options;
-        assert_eq!(opts["pin"], 3);
-        assert_eq!(opts["long_press_secs"], 3);
+    fn buttons_default_to_the_pisugar_s_button_line_but_stay_disabled() {
+        let c = PwnConfig::default();
+        // BCM GPIO3: the PiSugar S button pin, which is also I2C1 SCL.
+        assert_eq!(c.buttons.pin, 3);
+        assert_eq!(c.buttons.long_press_secs, 3);
+        assert_eq!(c.buttons.double_tap_ms, 400);
+        assert_eq!(c.buttons.debounce_ms, 30);
+        // Off by default: requires physical hardware, and the board's
+        // auto-power-on switch must be OFF or SCL is held low while charging.
+        assert!(!c.buttons.enabled);
+    }
+
+    #[test]
+    fn gpio_buttons_is_no_longer_a_plugin() {
+        let c = PwnConfig::default();
+        assert!(
+            !c.plugins.contains_key("gpio_buttons"),
+            "button handling moved into the Rust watcher; a stale plugin entry              would spawn the old detached shell loop alongside it"
+        );
     }
 }

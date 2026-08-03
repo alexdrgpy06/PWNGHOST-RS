@@ -174,17 +174,26 @@ enabled = true
 [plugins.fix_services]
 enabled = true
 
-# Off by default -- requires a physical button (e.g. the PiSugar S battery
-# module's button). BCM GPIO3 is shared with I2C1 SCL: PiSugar's own docs
-# require the board's "auto power-on" switch be set OFF before enabling
-# this, or the pin gets held low for wake-on-power and corrupts any real
-# I2C1 traffic. This is a physical switch on the board, not fixable in
-# software. Long-press (held >= long_press_secs) triggers a safe shutdown;
-# short-press is detected/logged only, no action bound.
-[plugins.gpio_buttons]
+# Physical button input. Off by default -- requires hardware (e.g. the
+# PiSugar S battery module's button on BCM GPIO3).
+#
+# HARDWARE PREREQUISITE: on a PiSugar S the button line is also I2C1 SCL, and
+# the board's physical "auto power-on" switch must be set OFF. With it ON, SCL
+# is held low while charging and the button will appear broken with no
+# software-diagnosable cause. This is a switch on the board; no software
+# setting can compensate for it. The image also ships dtparam=i2c_arm=off so
+# the kernel does not own the line -- if you add an I2C peripheral later you
+# must move the button to a different pin.
+#
+# Gestures: single tap cycles the e-ink info screens; double tap triggers
+# blueducky inject (a no-op unless [plugins.blueducky] is enabled); holding
+# for long_press_secs shuts down cleanly.
+[buttons]
 enabled = false
 pin = 3
 long_press_secs = 3
+double_tap_ms = 400
+debounce_ms = 30
 
 [plugins.gps]
 enabled = false

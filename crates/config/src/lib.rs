@@ -4,7 +4,7 @@ pub mod migrate;
 pub mod schema;
 
 pub use migrate::migrate_config;
-pub use schema::{MainConfig, PersonalityConfig, PwnConfig, UiConfig};
+pub use schema::{ButtonsConfig, MainConfig, PersonalityConfig, PwnConfig, UiConfig};
 
 use anyhow::{Context, Result};
 use figment::providers::{Env, Format, Serialized, Toml};

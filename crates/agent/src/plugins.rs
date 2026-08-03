@@ -245,7 +245,6 @@ impl PluginManager {
         ("bt_tether", include_str!("../../lua/bt_tether.lua")),
         ("cache", include_str!("../../lua/cache.lua")),
         ("fix_services", include_str!("../../lua/fix_services.lua")),
-        ("gpio_buttons", include_str!("../../lua/gpio_buttons.lua")),
         ("gps", include_str!("../../lua/gps.lua")),
         ("grid", include_str!("../../lua/grid.lua")),
         ("logtail", include_str!("../../lua/logtail.lua")),
