@@ -475,6 +475,89 @@ async fn check_internet() -> bool {
     }
 }
 
+/// What a gesture does. Separated from the event so the mapping is testable
+/// without a display, an agent, or a running loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonAction {
+    CycleScreen,
+    BlueduckyInject,
+    Shutdown,
+}
+
+fn action_for(event: buttons::ButtonEvent) -> ButtonAction {
+    use buttons::ButtonEvent;
+    match event {
+        ButtonEvent::SingleTap => ButtonAction::CycleScreen,
+        // Deliberately double, not single: a stray tap must never transmit.
+        ButtonEvent::DoubleTap => ButtonAction::BlueduckyInject,
+        ButtonEvent::LongHold => ButtonAction::Shutdown,
+    }
+}
+
+/// Run the action bound to a button gesture.
+async fn handle_button_event(
+    event: buttons::ButtonEvent,
+    screen_state: &mut ui::display::screens::ScreenState,
+    agent: &agent::Agent,
+) {
+    match action_for(event) {
+        ButtonAction::CycleScreen => {
+            let screen = screen_state.advance(agent.start.elapsed());
+            info!("button: screen -> {:?}", screen);
+        }
+        ButtonAction::BlueduckyInject => {
+            // Self-gating: the CLI checks `[plugins.blueducky].enabled`
+            // itself, so the gate lives in exactly one place and a disabled
+            // plugin makes this a fast no-op.
+            info!("button: blueducky inject");
+            tokio::spawn(async {
+                let exe = std::env::current_exe()
+                    .unwrap_or_else(|_| std::path::PathBuf::from("pwnghost-rs"));
+                let _ = tokio::process::Command::new(exe)
+                    .args(["blueducky", "inject"])
+                    .kill_on_drop(true)
+                    .status()
+                    .await;
+            });
+        }
+        ButtonAction::Shutdown => {
+            info!("button: long hold, shutting down");
+            let _ = tokio::process::Command::new("systemctl")
+                .arg("poweroff")
+                .status()
+                .await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod button_action_tests {
+    use super::*;
+    use crate::buttons::ButtonEvent;
+
+    #[test]
+    fn each_gesture_maps_to_exactly_one_action() {
+        assert_eq!(action_for(ButtonEvent::SingleTap), ButtonAction::CycleScreen);
+        assert_eq!(
+            action_for(ButtonEvent::DoubleTap),
+            ButtonAction::BlueduckyInject
+        );
+        assert_eq!(action_for(ButtonEvent::LongHold), ButtonAction::Shutdown);
+    }
+
+    #[test]
+    fn blueducky_is_on_double_tap_so_a_stray_single_tap_cannot_inject() {
+        // Moving BLE injection off single tap is a safety property, not a
+        // preference: a stray tap must never transmit.
+        assert_ne!(
+            action_for(ButtonEvent::SingleTap),
+            ButtonAction::BlueduckyInject
+        );
+        // Nor may a stray tap power the unit off mid-session.
+        assert_ne!(action_for(ButtonEvent::SingleTap), ButtonAction::Shutdown);
+    }
+}
+
 /// Decides when to fire the `on_internet_available` plugin hook.
 ///
 /// This was previously a bare rising-edge check (`online && !was_online`)
@@ -1295,9 +1378,48 @@ async fn main() -> anyhow::Result<()> {
         warn!("Plugin on_ready hook failed: {}", e);
     }
 
+    // Physical button (PiSugar S). Gated by both the config section and the
+    // boot-partition kill switch, so a watcher misbehaving in the field can be
+    // silenced without a reflash.
+    let mut screen_state = ui::display::screens::ScreenState::new(
+        config
+            .plugins
+            .get("wpa_sec")
+            .map(|p| p.enabled)
+            .unwrap_or(false),
+    );
+
+    let mut button_rx = if boot_cfg.buttons && config.buttons.enabled {
+        match buttons::spawn_watcher(&config.buttons) {
+            Ok(rx) => {
+                info!("button input active on GPIO{}", config.buttons.pin);
+                Some(rx)
+            }
+            Err(e) => {
+                // Loud, not silent. The previous Lua watcher failed silently
+                // when it could not claim the line, so the button just never
+                // worked and nothing in any log said why.
+                error!("button input unavailable: {:#}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     loop {
         heartbeat.beat();
         tokio::select! {
+            Some(event) = async {
+                match button_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    // No watcher: park this arm forever rather than spinning
+                    // the select loop on an immediately-ready None.
+                    None => std::future::pending().await,
+                }
+            } => {
+                handle_button_event(event, &mut screen_state, &agent).await;
+            }
             _ = bettercap_poll_interval.tick() => {
                 heartbeat.enter(liveness::Arm::BettercapPoll);
                 // Real perception: pull bettercap's live AP+client list and

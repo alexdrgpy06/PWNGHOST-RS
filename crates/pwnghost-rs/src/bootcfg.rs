@@ -69,6 +69,16 @@ pub struct BootCfg {
     /// own rate limiter (`RebuildTracker`) is constructed nowhere, so nothing
     /// throttles it.
     pub healer_rebuild: bool,
+
+    /// Watch the physical button (PiSugar S) on the configured GPIO.
+    ///
+    /// On by default -- `[buttons] enabled` in config.toml is the real gate,
+    /// and this exists so a watcher that misbehaves on real hardware can be
+    /// switched off by editing a text file on the FAT boot partition from any
+    /// PC, with no rebuild and no reflash. The line it claims (GPIO3) is also
+    /// I2C1 SCL, so "the button broke something" is a plausible enough field
+    /// failure to deserve its own lever.
+    pub buttons: bool,
 }
 
 impl Default for BootCfg {
@@ -77,6 +87,7 @@ impl Default for BootCfg {
             display: true,
             fw_monitor: false,
             healer_rebuild: false,
+            buttons: true,
         }
     }
 }
@@ -132,6 +143,7 @@ impl BootCfg {
                 "display" => cfg.display = on,
                 "fw_monitor" | "monitor" => cfg.fw_monitor = on,
                 "healer_rebuild" | "healer" => cfg.healer_rebuild = on,
+                "buttons" | "button" => cfg.buttons = on,
                 _ => {}
             }
         }
@@ -197,6 +209,16 @@ pub fn begin_trail() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buttons_flag_can_be_disabled_from_the_boot_partition() {
+        assert!(BootCfg::parse("").buttons, "defaults on");
+        assert!(!BootCfg::parse("buttons = off").buttons);
+        assert!(BootCfg::parse("buttons = on").buttons);
+        // Singular spelling accepted -- an operator editing this on a phone
+        // at 2am should not be defeated by an `s`.
+        assert!(!BootCfg::parse("button = off").buttons);
+    }
 
     #[test]
     fn defaults_keep_every_sdio_path_disabled() {

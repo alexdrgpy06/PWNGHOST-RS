@@ -479,6 +479,23 @@ rm -rf /var/lib/apt/lists/*
 log "Disabling dtoverlay=spi1-3cs (conflicts with e-ink RST on GPIO17)"
 sed -i 's/^dtoverlay=spi1-3cs/#dtoverlay=spi1-3cs/' "$BOOT_MNT/config.txt"
 
+# BCM GPIO3 is both I2C1 SCL and the PiSugar S button line. If I2C1 is active
+# the kernel owns that line and the button watcher cannot claim it -- which is
+# precisely how the old Lua watcher failed: completely silently, with the
+# button simply never working and nothing in any log to explain it.
+#
+# Nothing in this stack uses I2C: the e-ink panel is SPI, and the memtemp /
+# ups_lite plugins are disabled by default. The PiSugar S itself has no I2C at
+# all (PiSugar's own docs: the S series "does not support data communication"),
+# so there is nothing to lose here. If you ever add a real I2C peripheral, move
+# the button to another pin via [buttons] pin in /etc/pwnghost/config.toml.
+log "Disabling I2C1 so GPIO3 is free for the PiSugar S button"
+sed -i 's/^dtparam=i2c_arm=on/#dtparam=i2c_arm=on/' "$BOOT_MNT/config.txt"
+if ! grep -q '^dtparam=i2c_arm=off' "$BOOT_MNT/config.txt"; then
+    printf '\n# GPIO3 is the PiSugar S button line; I2C1 would take it.\ndtparam=i2c_arm=off\n' \
+        >> "$BOOT_MNT/config.txt"
+fi
+
 # pwnghost.conf: runtime kill-switches on the FAT boot partition, so a
 # subsystem can be disabled by editing a text file from Windows -- one boot per
 # experiment, no rebuild, no reflash. This is the only control channel that

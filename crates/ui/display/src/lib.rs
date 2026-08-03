@@ -4,6 +4,7 @@ pub mod driver;
 #[cfg(feature = "hardware")]
 mod epd_v4;
 pub mod fonts;
+pub mod screens;
 #[cfg(feature = "hardware")]
 mod hardware;
 mod kaomoji_font_data;
