@@ -308,32 +308,50 @@ pub fn queue_path(dir: &Path, service: &str) -> PathBuf {
 /// latter), so if we let each service call `enqueue` independently a bad
 /// path would silently vanish into every queue with no signal at all. Here
 /// it becomes a single `Err` the capture site can log once.
+///
+/// A failure on one service's queue (bad permissions, a stale root-owned
+/// file left by an overlay flash, a real I/O error) must not cost every
+/// *other* service its record of the same capture, so per-service failures
+/// are collected and the loop continues; the aggregate is reported as a
+/// single `Err` once every service has been tried.
 pub fn enqueue_for_services(dir: &Path, services: &[&str], capture_path: &str) -> Result<()> {
-    if capture_path.is_empty() {
-        anyhow::bail!("refusing to enqueue an empty capture path");
-    }
-    if capture_path.contains(['\t', '\n', '\r']) {
-        anyhow::bail!(
-            "refusing to enqueue capture path {capture_path:?}: contains a tab/newline/CR, \
-             which would split the on-disk row"
-        );
+    // Validate once, up front, before any per-service side effect. `enqueue`
+    // returns false for both "already present" and "malformed", so checking
+    // here is the only way the caller can learn which happened.
+    if capture_path.is_empty() || capture_path.contains(['\t', '\n', '\r']) {
+        anyhow::bail!("refusing malformed capture path {capture_path:?}");
     }
 
+    // One bad service file must not cost every other service its record of
+    // the same capture, so a failure is collected and the loop continues.
+    let mut failures: Vec<String> = Vec::new();
     for service in services {
         let path = queue_path(dir, service);
-        let mut queue = UploadQueue::load(&path).unwrap_or_else(|_| UploadQueue::empty(&path));
-        // Persist when either the row is new, or the file doesn't exist yet
-        // (a fresh flash must get its queue file created even though the row
-        // itself -- from an earlier call with the same path -- is already
-        // present in memory-only form). Already-known plus already-on-disk
-        // means there is nothing new to write.
+        // NOT `unwrap_or_else(|_| empty())`: `load` already returns Ok(empty)
+        // for a missing file, so the only errors it yields are real I/O
+        // failures -- and swallowing one would discard the whole backlog and
+        // then overwrite it with a single row.
+        let mut queue = match UploadQueue::load(&path) {
+            Ok(q) => q,
+            Err(e) => {
+                failures.push(format!("{service}: load failed: {e}"));
+                continue;
+            }
+        };
         let newly_added = queue.enqueue(capture_path);
-        let file_missing = !path.exists();
-        if newly_added || file_missing {
-            queue.persist()?;
+        let must_persist = newly_added || !path.exists();
+        if must_persist {
+            if let Err(e) = queue.persist() {
+                failures.push(format!("{service}: persist failed: {e}"));
+            }
         }
     }
-    Ok(())
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("upload queue enqueue failures: {}", failures.join("; "))
+    }
 }
 
 #[cfg(test)]
@@ -511,5 +529,40 @@ mod tests {
         assert!(err.to_string().contains("capture path"));
         // Nothing should have been written for any service.
         assert!(!dir.path().join("wpa-sec.tsv").exists());
+    }
+
+    #[test]
+    fn a_load_error_does_not_silently_discard_a_queue_and_overwrite_it() {
+        // A directory where the queue file should be makes load() fail with a
+        // real I/O error (not NotFound). The backlog must NOT be silently
+        // replaced by a fresh single-row file.
+        let dir = tempdir().unwrap();
+        let qpath = queue_path(dir.path(), "wpa-sec");
+        std::fs::create_dir_all(&qpath).unwrap();
+
+        let result = enqueue_for_services(dir.path(), &["wpa-sec"], "/a/one.pcapng");
+        assert!(result.is_err(), "a real I/O error must surface, not be swallowed");
+        // The path is still the directory we made -- nothing overwrote it.
+        assert!(qpath.is_dir());
+    }
+
+    #[test]
+    fn one_failing_service_does_not_prevent_the_others_from_recording_the_capture() {
+        let dir = tempdir().unwrap();
+        // Make only wigle's queue path unreadable-as-a-file.
+        std::fs::create_dir_all(queue_path(dir.path(), "wigle")).unwrap();
+
+        let result = enqueue_for_services(
+            dir.path(),
+            &["wpa-sec", "wigle", "ohcapi"],
+            "/a/one.pcapng",
+        );
+        assert!(result.is_err(), "the failure must still be reported");
+
+        // ...but the healthy services recorded the capture anyway.
+        for service in ["wpa-sec", "ohcapi"] {
+            let q = UploadQueue::load(&queue_path(dir.path(), service)).unwrap();
+            assert_eq!(q.counts().pending, 1, "{service} should have recorded it");
+        }
     }
 }
