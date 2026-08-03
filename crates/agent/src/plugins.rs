@@ -160,13 +160,20 @@ impl LuaPlugin {
         let cell = progress;
         let report = self.lua.create_function(
             move |_, (service, current, total): (String, u32, u32)| -> mlua::Result<()> {
-                if let Ok(mut guard) = cell.lock() {
-                    *guard = if total == 0 {
-                        None
-                    } else {
-                        Some(format!("{service} ({current}/{total})"))
-                    };
-                }
+                // This cell holds only a cosmetic display string (e.g.
+                // "wpa-sec (2/7)"). If some future holder of the same
+                // `Arc<Mutex<_>>` -- the e-ink display code is expected to be
+                // one -- ever panics while holding the lock, the poison is
+                // permanent: silently skipping the update on a poisoned lock
+                // would freeze a stale string on the panel forever with no
+                // way to recover. Recovering the lock and proceeding is
+                // strictly better than that permanent freeze.
+                let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = if total == 0 {
+                    None
+                } else {
+                    Some(format!("{service} ({current}/{total})"))
+                };
                 Ok(())
             },
         )?;
@@ -1001,5 +1008,95 @@ mod tests {
 
         let verdict: String = plugin.lua.globals().get("verdict").unwrap();
         assert_eq!(verdict, "done");
+    }
+
+    #[tokio::test]
+    async fn queue_api_is_wired_through_both_real_insertion_sites() {
+        // Regression test for: `register_queue_api_with_progress` must be
+        // called at BOTH places a plugin is inserted into `self.plugins` --
+        // the disk-loading branch of `load_plugins`, and
+        // `load_builtin_plugins`. Every other queue-API test in this file
+        // constructs a `LuaPlugin` directly and wires the queue API by hand,
+        // bypassing both real insertion sites entirely; none of them would
+        // notice if a future edit dropped or reordered the
+        // `register_queue_api_with_progress` call at either site. This test
+        // goes through the real `PluginManager::load` production path
+        // instead, so it actually exercises both.
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_path = dir.path().join("queue_probe.lua");
+        tokio::fs::write(
+            &plugin_path,
+            r#"
+            function probe()
+              local claimed = queue_claim("wpa-sec", 1)
+              probe_claimed_len = #claimed
+              assert(type(queue_report) == "function", "queue_report missing")
+              assert(type(queue_mark) == "function", "queue_mark missing")
+              assert(type(queue_progress) == "function", "queue_progress missing")
+              probe_ok = true
+            end
+            "#,
+        )
+        .await
+        .unwrap();
+
+        let mut config = config::PwnConfig::default();
+        config.main.custom_plugins = dir.path().to_string_lossy().to_string();
+
+        // Loads `queue_probe` from `dir` via `load_plugins`' disk branch,
+        // then loads every built-in (including `wpa_sec`) via
+        // `load_builtin_plugins` -- both real production insertion sites,
+        // in one call.
+        let mgr = PluginManager::load(&config).await.unwrap();
+
+        // Site 1: a plugin loaded from disk via `load_plugins`.
+        let disk_plugin = mgr
+            .get_plugin("queue_probe")
+            .expect("queue_probe.lua should have loaded from the custom_plugins dir");
+        disk_plugin.execute("probe").expect(
+            "queue_claim/queue_report/queue_mark/queue_progress must be registered on \
+             a plugin loaded via load_plugins, or its upload drain fails at runtime \
+             with \"attempt to call a nil value\"",
+        );
+        let ok: bool = disk_plugin.lua.globals().get("probe_ok").unwrap();
+        assert!(ok, "probe() must run to completion for the queue API to count as wired");
+
+        // Site 2: a built-in plugin loaded via `load_builtin_plugins`. Its
+        // real source doesn't define `probe`, so load a tiny probe function
+        // into the *same* Lua state the plugin already runs in and call
+        // that -- this checks the exact globals `load_builtin_plugins`
+        // registered on this plugin, not a fresh unrelated Lua instance.
+        // `cache` is one of the safe-by-default built-ins (see
+        // `config::schema::default_plugins`), so it is enabled without any
+        // extra config here.
+        let builtin_plugin = mgr
+            .get_plugin("cache")
+            .expect("cache builtin should be enabled by default");
+        builtin_plugin
+            .lua
+            .load(
+                r#"
+                function __probe()
+                  local claimed = queue_claim("wpa-sec", 1)
+                  __probe_claimed_len = #claimed
+                  assert(type(queue_report) == "function", "queue_report missing")
+                  assert(type(queue_mark) == "function", "queue_mark missing")
+                  assert(type(queue_progress) == "function", "queue_progress missing")
+                  __probe_ok = true
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        builtin_plugin.execute("__probe").expect(
+            "queue_claim/queue_report/queue_mark/queue_progress must be registered on \
+             a plugin loaded via load_builtin_plugins, or its upload drain fails at \
+             runtime with \"attempt to call a nil value\"",
+        );
+        let builtin_ok: bool = builtin_plugin.lua.globals().get("__probe_ok").unwrap();
+        assert!(
+            builtin_ok,
+            "__probe() must run to completion for the queue API to count as wired"
+        );
     }
 }
