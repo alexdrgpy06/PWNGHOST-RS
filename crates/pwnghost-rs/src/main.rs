@@ -220,6 +220,19 @@ enum Command {
         #[command(subcommand)]
         cmd: blueducky::BlueduckyCli,
     },
+    /// Merge a raw wpa-sec potfile download into the durable store.
+    ///
+    /// Invoked by `wpa_sec.lua` after it downloads the account potfile, so
+    /// the merge logic has exactly one tested implementation
+    /// (`pwncore::potfile`) rather than a second, untested one in Lua.
+    PotfileMerge {
+        /// Raw `bssid:station:ssid:password` download from wpa-sec.
+        #[arg(long)]
+        input: String,
+        /// Durable merged store to update in place.
+        #[arg(long)]
+        potfile: String,
+    },
 }
 
 /// Read the MAC address of `iface` from sysfs, for use as our mesh identity.
@@ -616,6 +629,29 @@ async fn main() -> anyhow::Result<()> {
     if let Some(Command::Blueducky { cmd }) = &args.cmd {
         let code = blueducky::run_cli(cmd, &args.config).await?;
         std::process::exit(code);
+    }
+
+    if let Some(Command::PotfileMerge { input, potfile }) = &args.cmd {
+        let raw = std::fs::read_to_string(input)
+            .map_err(|e| anyhow::anyhow!("reading wpa-sec download {input}: {e}"))?;
+        let path = std::path::Path::new(potfile);
+        // NOT `unwrap_or_else(|_| empty())`: `load` already returns Ok(empty)
+        // for a missing file, so swallowing an error here would discard every
+        // credential recovered so far and then overwrite the file with only
+        // whatever this one download happened to contain.
+        let mut pot = pwncore::potfile::Potfile::load(path)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let added = pot.merge_raw(&raw, now);
+        pot.persist()?;
+        println!(
+            "merged {} new credential(s), {} total",
+            added,
+            pot.entries().len()
+        );
+        std::process::exit(0);
     }
 
     // Config has to load before logging is initialized -- the log file
