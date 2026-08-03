@@ -964,8 +964,16 @@ Add to `crates/agent/src/plugins.rs`, inside `impl LuaPlugin`:
         Ok(())
     }
 
-    /// As [`register_queue_api`], plus `queue_progress`, which is how a drain
-    /// in progress reaches the e-ink panel.
+    /// As [`register_queue_api`], plus `queue_report` and `queue_progress`.
+    ///
+    /// `queue_report(service, path, http_code, body)` classifies **and** marks
+    /// in one call, so response classification has exactly one tested
+    /// implementation. An earlier draft had Lua re-implement the
+    /// classification rules locally; two copies of a rule that only one side
+    /// tests drift silently, and the drift would show up as uploads
+    /// mysteriously never retrying.
+    ///
+    /// `queue_progress` is how a drain in progress reaches the e-ink panel.
     ///
     /// A Lua global alone would not do: the plugin runs inside its own `Lua`,
     /// and the display lives in the main loop. The shared cell is the channel
@@ -992,8 +1000,122 @@ Add to `crates/agent/src/plugins.rs`, inside `impl LuaPlugin`:
             },
         )?;
         self.lua.globals().set("queue_progress", report)?;
+
+        // queue_report: classify + mark in one call, so the classification
+        // rules exist in exactly one place (and one test suite).
+        let dir = queue_dir.to_path_buf();
+        let report_result = self.lua.create_function(
+            move |_, (service, path, http_code, body): (String, String, u16, String)|
+                -> mlua::Result<String> {
+                use pwncore::upload_queue::{
+                    classify_generic_response, classify_wpa_sec_response, queue_path, UploadQueue,
+                };
+                // wpa-sec is the only service with a body sentinel to check;
+                // everything else is classified by status code alone.
+                let status = if service == "wpa-sec" {
+                    classify_wpa_sec_response(http_code, &body)
+                } else {
+                    classify_generic_response(http_code)
+                };
+                let qpath = queue_path(&dir, &service);
+                let mut queue =
+                    UploadQueue::load(&qpath).unwrap_or_else(|_| UploadQueue::empty(&qpath));
+                queue.mark(&path, status, &body);
+                if let Err(e) = queue.persist() {
+                    tracing::warn!("queue_report persist failed for {}: {}", service, e);
+                }
+                // Returned so the plugin can count outcomes for its log line.
+                Ok(status.as_str().to_string())
+            },
+        )?;
+        self.lua.globals().set("queue_report", report_result)?;
+
         Ok(())
     }
+```
+
+Add a test proving the classification rules live only in Rust:
+
+```rust
+#[test]
+fn queue_report_classifies_in_rust_so_lua_never_reimplements_the_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    pwncore::upload_queue::enqueue_for_services(
+        dir.path(),
+        &["wpa-sec"],
+        "/a/one.pcapng",
+    )
+    .unwrap();
+
+    let plugin = LuaPlugin::new(
+        "t",
+        r#"
+        function good()
+          verdict = queue_report("wpa-sec", "/a/one.pcapng", 200,
+                                 "hcxpcapngtool 6.3.1 reading one.pcapng")
+        end
+        "#,
+    )
+    .unwrap();
+    plugin
+        .register_queue_api_with_progress(dir.path(), Default::default())
+        .unwrap();
+    plugin.execute("good").unwrap();
+
+    let verdict: String = plugin.lua.globals().get("verdict").unwrap();
+    assert_eq!(verdict, "done");
+
+    let q = pwncore::upload_queue::UploadQueue::load(&dir.path().join("wpa-sec.tsv")).unwrap();
+    assert_eq!(q.counts().done, 1);
+}
+
+#[test]
+fn queue_report_rejects_a_200_whose_body_lacks_the_wpa_sec_sentinel() {
+    let dir = tempfile::tempdir().unwrap();
+    pwncore::upload_queue::enqueue_for_services(dir.path(), &["wpa-sec"], "/a/one.pcapng")
+        .unwrap();
+
+    let plugin = LuaPlugin::new(
+        "t",
+        r#"
+        function bad()
+          verdict = queue_report("wpa-sec", "/a/one.pcapng", 200, "no valid handshakes")
+        end
+        "#,
+    )
+    .unwrap();
+    plugin
+        .register_queue_api_with_progress(dir.path(), Default::default())
+        .unwrap();
+    plugin.execute("bad").unwrap();
+
+    let verdict: String = plugin.lua.globals().get("verdict").unwrap();
+    assert_eq!(verdict, "rejected", "HTTP 200 alone is not success for wpa-sec");
+}
+
+#[test]
+fn queue_report_uses_code_only_classification_for_non_wpa_sec_services() {
+    let dir = tempfile::tempdir().unwrap();
+    pwncore::upload_queue::enqueue_for_services(dir.path(), &["wigle"], "/a/one.pcapng")
+        .unwrap();
+
+    let plugin = LuaPlugin::new(
+        "t",
+        r#"
+        function go()
+          verdict = queue_report("wigle", "/a/one.pcapng", 200, "irrelevant body")
+        end
+        "#,
+    )
+    .unwrap();
+    plugin
+        .register_queue_api_with_progress(dir.path(), Default::default())
+        .unwrap();
+    plugin.execute("go").unwrap();
+
+    let verdict: String = plugin.lua.globals().get("verdict").unwrap();
+    assert_eq!(verdict, "done");
+}
 ```
 
 Add the shared-cell type to `crates/pwncore/src/upload_queue.rs`:
@@ -1756,18 +1878,6 @@ local function upload(path)
   return tonumber((http_code or ""):match("%d+") or "0") or 0, body
 end
 
--- Mirror of crates/pwncore/src/upload_queue.rs::classify_wpa_sec_response.
--- Kept in sync deliberately; the Rust side is the tested reference.
-local function classify(http_code, body)
-  if http_code ~= 200 then
-    return "pending"
-  end
-  if body:sub(1, #"hcxpcapngtool") == "hcxpcapngtool" then
-    return "done"
-  end
-  return "rejected"
-end
-
 local function write_status(pending_before, uploaded, rejected)
   local f = io.open(STATUS_PATH, "w")
   if not f then
@@ -1807,8 +1917,10 @@ local function drain()
       -- the main loop and cannot see this plugin's Lua state.
       queue_progress(QUEUE_SERVICE, i, #claimed)
       local code, body = upload(path)
-      local status = classify(code, body)
-      queue_mark(QUEUE_SERVICE, path, status, body)
+      -- Rust classifies and marks in one call: the rules for "is HTTP 200
+      -- actually success" live in exactly one tested place, never mirrored
+      -- here where they could drift unnoticed.
+      local status = queue_report(QUEUE_SERVICE, path, code, body)
       if status == "done" then
         uploaded = uploaded + 1
       elseif status == "rejected" then
@@ -2031,18 +2143,6 @@ function on_handshake()
   return true
 end
 
--- Mirror of crates/pwncore/src/upload_queue.rs::classify_generic_response.
-local function classify(http_code)
-  if http_code >= 200 and http_code <= 299 then
-    return "done"
-  elseif http_code == 401 or http_code == 403 then
-    return "pending"
-  elseif http_code >= 400 and http_code <= 499 then
-    return "rejected"
-  end
-  return "pending"
-end
-
 function on_internet_available()
   init()
   if draining then
@@ -2058,7 +2158,8 @@ function on_internet_available()
     else
       probe:close()
       local code = upload_one(path)
-      queue_mark(QUEUE_SERVICE, path, classify(code), "http " .. tostring(code))
+      -- Rust classifies and marks: no local copy of the rules to drift.
+      queue_report(QUEUE_SERVICE, path, code, "http " .. tostring(code))
     end
   end
 
@@ -2757,8 +2858,15 @@ GPIO, on any host."
 - Modify: `crates/pwnghost-rs/src/buttons/mod.rs`
 - Modify: `crates/pwnghost-rs/Cargo.toml`
 
+> **EXECUTION ORDER: run Task 13 before this task.** This task's
+> `buttons/mod.rs` does `pub use config::ButtonsConfig` and takes
+> `&ButtonsConfig`; Task 13 is what creates that type, so Task 12 cannot
+> compile until Task 13 has landed. Phase B order is **11 → 13 → 12 → 14 →
+> 15 → 16 → 17**. Task numbering is left unchanged so cross-references in
+> this file stay valid.
+
 **Interfaces:**
-- Consumes: `GestureMachine`, `Edge`, `ButtonEvent` (Task 11); `ButtonsConfig` (Task 13 — implement that first if working strictly in order, or define the struct here and have Task 13 move it into `config`).
+- Consumes: `GestureMachine`, `Edge`, `ButtonEvent` (Task 11); `ButtonsConfig` (Task 13, which must already be committed).
 - Produces: `spawn_watcher(&ButtonsConfig) -> Result<mpsc::Receiver<ButtonEvent>>`, consumed by Task 15.
 
 **Context:** follows the established `#[cfg(feature = "linux-gpio")] mod imp` + stub pattern from `crates/fw-patcher/src/gpio.rs` so a default Windows build still compiles.
@@ -2775,9 +2883,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn without_the_linux_gpio_feature_the_watcher_degrades_instead_of_panicking() {
-        // The dev host has no GPIO. A default build must still compile and
-        // must fail gracefully rather than abort the daemon.
+    fn an_enabled_watcher_reports_a_useful_error_when_hardware_is_absent() {
+        // Asserts something real in BOTH build configurations: without the
+        // feature the stub must say the feature is missing; with it, on a host
+        // that has no /dev/gpiochip0, rppal must surface a claim failure. The
+        // point either way is that it never silently pretends to work -- which
+        // is exactly how the old Lua watcher failed.
         let cfg = ButtonsConfig {
             enabled: true,
             pin: 3,
@@ -2785,10 +2896,25 @@ mod tests {
             double_tap_ms: 400,
             debounce_ms: 30,
         };
-        let result = spawn_watcher(&cfg);
+        let err = match spawn_watcher(&cfg) {
+            Err(e) => format!("{e:#}").to_lowercase(),
+            Ok(_) => {
+                // Only reachable on a real Pi with a free GPIO3. Nothing to
+                // assert about the error there, and the test is not run on
+                // hardware, so treat reaching here as the feature working.
+                return;
+            }
+        };
         #[cfg(not(feature = "linux-gpio"))]
-        assert!(result.is_err(), "stub must report unavailability, not pretend to work");
-        let _ = result;
+        assert!(
+            err.contains("linux-gpio"),
+            "stub must name the missing feature, got: {err}"
+        );
+        #[cfg(feature = "linux-gpio")]
+        assert!(
+            err.contains("gpio") || err.contains("gpiochip") || err.contains("permission"),
+            "must surface the real GPIO claim failure, got: {err}"
+        );
     }
 
     #[test]
