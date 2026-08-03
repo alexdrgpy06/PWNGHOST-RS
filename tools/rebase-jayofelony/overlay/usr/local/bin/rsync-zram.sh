@@ -66,8 +66,11 @@ main() {
     exit "$rc"
 }
 
-# `--source-only` lets the test suite source this file to unit-test sync_dir
-# without performing a real sync.
-if [ "${1:-}" != "--source-only" ]; then
+# Sourced by the test suite to unit-test sync_dir without performing a real
+# sync. An environment variable, not a positional argument: passing arguments
+# to `.` is a bash extension that dash (the default /bin/sh on Debian, Ubuntu
+# and Raspberry Pi OS) silently ignores, which would let main() run for real
+# and write to /var/lib/pwnghost during a test.
+if [ "${RSYNC_ZRAM_SOURCE_ONLY:-}" != "1" ]; then
     main
 fi

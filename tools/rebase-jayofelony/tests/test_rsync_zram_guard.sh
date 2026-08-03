@@ -13,7 +13,7 @@ mkdir -p "$SRC" "$DST"
 echo "irreplaceable" > "$DST/potfile"
 
 # shellcheck disable=SC1090
-. "$SCRIPT" --source-only
+RSYNC_ZRAM_SOURCE_ONLY=1 . "$SCRIPT"
 
 fails=0
 
@@ -60,6 +60,47 @@ if [ ! -d "$TMP/missing" ]; then
     else
         echo "ok: missing source did not wipe destination"
     fi
+fi
+
+# --- mountpoint-refusal branch ---------------------------------------------
+# The subtlest guard: a stale, non-empty leftover directory from before a
+# failed re-mount (source exists, is non-empty, but is not a mountpoint).
+# `mountpoint` doesn't exist on the Windows git-bash dev host, so stub it via
+# a directory prepended to PATH -- created and destroyed entirely inside
+# $TMP (removed by the EXIT trap), never touching a system location such as
+# /usr/local/bin. PATH is restored right after use.
+STUBBIN="$TMP/stubbin"
+mkdir -p "$STUBBIN"
+cat > "$STUBBIN/mountpoint" <<'EOF'
+#!/bin/sh
+# Always report "not a mountpoint" so the refusal branch is exercised
+# regardless of what the real filesystem thinks of $TMP.
+exit 1
+EOF
+chmod +x "$STUBBIN/mountpoint"
+
+SRC3="$TMP/src3"
+DST3="$TMP/dst3"
+mkdir -p "$SRC3" "$DST3"
+echo "stale leftover" > "$SRC3/leftover"
+echo "irreplaceable2" > "$DST3/potfile"
+
+OLDPATH="$PATH"
+PATH="$STUBBIN:$PATH"
+export PATH
+sync_dir "$SRC3" "$DST3" 2>/dev/null
+rc=$?
+PATH="$OLDPATH"
+export PATH
+
+if [ "$rc" -eq 0 ]; then
+    echo "FAIL: non-empty, non-mountpoint source was not refused"
+    fails=$((fails + 1))
+elif [ ! -f "$DST3/potfile" ]; then
+    echo "FAIL: non-mountpoint source wiped destination"
+    fails=$((fails + 1))
+else
+    echo "ok: non-empty, non-mountpoint source refused"
 fi
 
 [ "$fails" -eq 0 ] || exit 1
