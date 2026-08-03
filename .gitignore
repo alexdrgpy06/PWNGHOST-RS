@@ -54,3 +54,10 @@ tools/*.log
 tools/test_cracked/
 tools/test_staging/
 tools/test_wpa_sec.potfile
+
+# pi-gen build output. `work/` is the in-progress rootfs (tens of GB, contains
+# loop-mounted images) and `deploy/` holds the finished .img.xz -- neither
+# belongs in git, and `work/` may contain live mountpoints mid-build.
+pi-gen/work/
+pi-gen/deploy/
+build/
