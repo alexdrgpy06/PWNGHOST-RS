@@ -1,10 +1,34 @@
 -- wigle plugin: uploads discovered WiFi networks to wigle.net for
 -- wardriving crowdsourcing.
--- Hooks: on_ready, on_handshake. Available globals on_handshake:
--- `handshake_bssid`, `handshake_ssid`, `handshake_path`.
+--
+-- # Why this spools ROWS, not file paths
+-- The other upload plugins queue a path to a capture file and upload that
+-- file later. wigle cannot work that way: it uploads neither the pcap nor the
+-- hash file, but a CSV row built from a **live gpsd fix taken at the moment of
+-- capture**. That fix does not exist any more by the time a queue drains
+-- hours later at home, and this plugin refuses to fabricate coordinates (see
+-- the note in `init`). Queuing a file path would therefore either lose the
+-- location or invent one.
+--
+-- So the row -- with its real coordinates and real timestamp -- is appended to
+-- a durable spool at capture time, and only the *upload* is deferred to
+-- `on_internet_available`. That is the same offline-capture/online-later fix
+-- the other plugins got, applied to the artifact wigle actually sends.
+--
+-- Hooks: on_ready, on_handshake, on_internet_available.
 
 local CONFIG_PATH = "/etc/pwnghost/config.toml"
 local TMP_CSV = "/var/tmp/pwnghost/wigle_upload.csv"
+-- Durable: on the SD card, not the 10MB zram data mount. A spool that does
+-- not survive a power cut defeats the entire point of spooling.
+local SPOOL_DIR = "/var/lib/pwnghost/wigle"
+local SPOOL_PATH = SPOOL_DIR .. "/spool.csv"
+-- WigleWifi CSV preamble. Written only into the assembled upload, never into
+-- the spool, so the spool stays a plain list of data rows.
+local CSV_HEADER =
+  "WigleWifi-1.4,appRelease=1.0,model=pwnghost-rs,release=1.0,device=pwnghost,display=headless,board=RaspberryPi,brand=pwnghost\n" ..
+  "MAC,SSID,AuthMode,FirstSeen,Channel,RSSI,CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,Type\n"
+local uploading = false
 
 local initialized = false
 local api_key = nil
@@ -103,34 +127,99 @@ function on_handshake()
   -- produce a crackable 4-way handshake, so "[WPA]" is a safe generic tag;
   -- channel/RSSI are left blank since this build has no real source for
   -- them at handshake time.
-  local csv = "WigleWifi-1.4,appRelease=1.0,model=pwnghost-rs,release=1.0,device=pwnghost,display=headless,board=RaspberryPi,brand=pwnghost\n" ..
-    "MAC,SSID,AuthMode,FirstSeen,Channel,RSSI,CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,Type\n" ..
-    string.format("%s,%s,[WPA],%s,,,%s,%s,,,WIFI\n", handshake_bssid, handshake_ssid, now, lat, lon)
+  --
+  -- Commas in an SSID would shift every later column, so they are stripped --
+  -- the SSID is attacker-controlled and this is a positional CSV.
+  local ssid = tostring(handshake_ssid):gsub("[,\r\n]", " ")
+  local row = string.format(
+    "%s,%s,[WPA],%s,,,%s,%s,,,WIFI\n", handshake_bssid, ssid, now, lat, lon)
 
-  local out = io.open(TMP_CSV, "w")
-  if not out then
-    io.stderr:write("[wigle] could not write temp csv file " .. TMP_CSV .. "\n")
+  -- Append to the durable spool. The upload happens later, when there is
+  -- actually a link; the fix has to be recorded NOW because it is gone by then.
+  os.execute("mkdir -p '" .. SPOOL_DIR .. "' 2>/dev/null")
+  local spool = io.open(SPOOL_PATH, "a")
+  if not spool then
+    io.stderr:write("[wigle] could not append to spool " .. SPOOL_PATH .. "\n")
     return true
   end
-  out:write(csv)
-  out:close()
+  spool:write(row)
+  spool:close()
 
-  local cmd = string.format(
-    "curl -s -m 30 -o /dev/null -w '%%{http_code}' -H 'Authorization: Basic %s' -H 'Accept: application/json' -F 'donate=false' -F 'file=@%s;type=text/csv' https://api.wigle.net/api/v2/file/upload 2>/dev/null",
-    api_key, TMP_CSV)
+  io.stderr:write(string.format("[wigle] spooled %s (%s) at %s,%s\n",
+    ssid, tostring(handshake_bssid), lat, lon))
+  return true
+end
 
-  local handle = io.popen(cmd)
-  local http_code = handle and handle:read("*a")
-  if handle then
-    handle:close()
+-- Fired on a cadence while online (see InternetTrigger in main.rs). Uploads
+-- every spooled row in one CSV, then clears the spool -- but only on a
+-- confirmed 200, so a failed upload keeps the rows for the next attempt
+-- rather than discarding wardriving data that cannot be recaptured.
+function on_internet_available()
+  init()
+
+  if not api_key or api_key == "" or uploading then
+    return true
   end
-  os.remove(TMP_CSV)
 
-  if http_code == "200" then
-    io.stderr:write(string.format("[wigle] uploaded %s (%s)\n", tostring(handshake_ssid), tostring(handshake_bssid)))
-  else
-    io.stderr:write("[wigle] upload failed (http=" .. tostring(http_code) .. ")\n")
+  local spool = io.open(SPOOL_PATH, "r")
+  if not spool then
+    return true
+  end
+  local rows = spool:read("*a") or ""
+  spool:close()
+  if rows:match("^%s*$") then
+    return true
   end
 
+  uploading = true
+  local ok, err = pcall(function()
+    local out = io.open(TMP_CSV, "w")
+    if not out then
+      io.stderr:write("[wigle] could not write temp csv file " .. TMP_CSV .. "\n")
+      return
+    end
+    out:write(CSV_HEADER)
+    out:write(rows)
+    out:close()
+
+    local cmd = string.format(
+      "curl -s -m 60 -o /dev/null -w '%%{http_code}' -H 'Authorization: Basic %s' -H 'Accept: application/json' -F 'donate=false' -F 'file=@%s;type=text/csv' https://api.wigle.net/api/v2/file/upload 2>/dev/null",
+      api_key, TMP_CSV)
+
+    local handle = io.popen(cmd)
+    local http_code = handle and handle:read("*a")
+    if handle then
+      handle:close()
+    end
+    os.remove(TMP_CSV)
+
+    local _, row_count = rows:gsub("\n", "")
+    if (http_code or ""):match("200") then
+      -- Cleared only after a confirmed success. Note rows spooled *during*
+      -- this upload would be lost by a blind truncate, so remove exactly what
+      -- was sent by rewriting whatever arrived since.
+      local after = io.open(SPOOL_PATH, "r")
+      local current = after and after:read("*a") or ""
+      if after then
+        after:close()
+      end
+      local remainder = current:sub(#rows + 1)
+      local rewrite = io.open(SPOOL_PATH, "w")
+      if rewrite then
+        rewrite:write(remainder)
+        rewrite:close()
+      end
+      io.stderr:write(string.format("[wigle] uploaded %d spooled row(s)\n", row_count))
+    else
+      io.stderr:write(string.format(
+        "[wigle] upload failed (http=%s), keeping %d spooled row(s) for retry\n",
+        tostring(http_code), row_count))
+    end
+  end)
+
+  uploading = false
+  if not ok then
+    io.stderr:write("[wigle] upload failed: " .. tostring(err) .. "\n")
+  end
   return true
 end

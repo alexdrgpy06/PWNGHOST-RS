@@ -1,10 +1,22 @@
 -- ohcapi plugin: uploads captured handshakes to onlinehashcrack.com's V2
 -- task API.
--- Hooks: on_ready, on_handshake. Available globals on_handshake:
--- `handshake_bssid`, `handshake_ssid`, `handshake_path`.
+--
+-- # Why this drains a queue
+-- Uploading from `on_handshake` meant uploading at the one moment a roaming
+-- pwnagotchi is guaranteed to be offline, with no retry and no record -- so
+-- captures made while walking were lost. The Rust capture path now enqueues
+-- the `.hc22000` path for this service (OnlineHashCrack takes hashcat 22000
+-- lines directly, so it wants the hash file, NOT the raw pcap that wpa-sec
+-- wants), and this plugin drains that queue when the link is actually up.
+--
+-- Hooks: on_ready, on_internet_available, on_handshake.
 
 local CONFIG_PATH = "/etc/pwnghost/config.toml"
 local TMP_PAYLOAD = "/var/tmp/pwnghost/ohcapi_payload.json"
+local QUEUE_SERVICE = "ohcapi"
+-- Bound each drain so a large backlog cannot monopolise the link.
+local MAX_PER_DRAIN = 10
+local draining = false
 
 local initialized = false
 local api_key = nil
@@ -65,17 +77,19 @@ function on_ready()
   return true
 end
 
+-- Enqueueing is the Rust capture path's job now (see upload_queue.rs), so a
+-- capture is recorded whether or not this plugin ran or the link was up.
 function on_handshake()
-  init()
+  return true
+end
 
-  if not api_key or api_key == "" then
-    return true
-  end
-
-  local f = io.open(handshake_path, "r")
+-- Upload one already-captured .hc22000 file. Returns the HTTP status code, or
+-- nil when the file is unreadable/empty (a terminal condition, not a retry).
+local function upload_one(hash_path)
+  local f = io.open(hash_path, "r")
   if not f then
-    io.stderr:write("[ohcapi] could not read handshake file: " .. tostring(handshake_path) .. "\n")
-    return true
+    io.stderr:write("[ohcapi] could not read handshake file: " .. tostring(hash_path) .. "\n")
+    return nil
   end
 
   local hashes = {}
@@ -87,13 +101,13 @@ function on_handshake()
   f:close()
 
   if #hashes == 0 then
-    io.stderr:write("[ohcapi] no hash lines found in " .. tostring(handshake_path) .. "\n")
-    return true
+    io.stderr:write("[ohcapi] no hash lines found in " .. tostring(hash_path) .. "\n")
+    return nil
   end
 
   -- OnlineHashCrack's V2 API takes hashcat 22000-format lines directly, so
-  -- no further conversion is needed -- `handshake_path` is already
-  -- validated hashcat output from this project's capture pipeline.
+  -- no further conversion is needed -- the queued path is already validated
+  -- hashcat output from this project's capture pipeline.
   local payload = string.format(
     '{"api_key":"%s","agree_terms":"yes","action":"add_tasks","algo_mode":22000,"hashes":[%s],"receive_email":"%s"}',
     json_escape(api_key), table.concat(hashes, ","), json_escape(receive_email))
@@ -101,7 +115,8 @@ function on_handshake()
   local out = io.open(TMP_PAYLOAD, "w")
   if not out then
     io.stderr:write("[ohcapi] could not write temp payload file " .. TMP_PAYLOAD .. "\n")
-    return true
+    -- Local failure, not the server's verdict: leave it retryable.
+    return 0
   end
   out:write(payload)
   out:close()
@@ -117,10 +132,44 @@ function on_handshake()
   end
   os.remove(TMP_PAYLOAD)
 
-  if http_code == "200" then
-    io.stderr:write(string.format("[ohcapi] uploaded %d hash(es) for %s\n", #hashes, tostring(handshake_ssid)))
+  local code = tonumber((http_code or ""):match("%d+") or "0") or 0
+  if code == 200 then
+    io.stderr:write(string.format("[ohcapi] uploaded %d hash(es) from %s\n", #hashes, hash_path))
   else
-    io.stderr:write("[ohcapi] upload failed (http=" .. tostring(http_code) .. ")\n")
+    io.stderr:write("[ohcapi] upload failed (http=" .. tostring(code) .. ")\n")
+  end
+  return code
+end
+
+-- Fired on a cadence while online (see InternetTrigger in main.rs). The only
+-- moment we know the link is actually up.
+function on_internet_available()
+  init()
+
+  if not api_key or api_key == "" or draining then
+    return true
+  end
+  draining = true
+
+  -- pcall so an error mid-drain cannot leave `draining` stuck true, which
+  -- would silently disable uploads for the rest of the process lifetime.
+  local ok, err = pcall(function()
+    local claimed = queue_claim(QUEUE_SERVICE, MAX_PER_DRAIN)
+    for _, path in ipairs(claimed or {}) do
+      local code = upload_one(path)
+      if code == nil then
+        -- Unreadable or empty hash file: terminal, retrying cannot help.
+        queue_mark(QUEUE_SERVICE, path, "gone", "hash file missing or empty")
+      else
+        -- Rust classifies and marks: no local copy of the rules to drift.
+        queue_report(QUEUE_SERVICE, path, code, "http " .. tostring(code))
+      end
+    end
+  end)
+
+  draining = false
+  if not ok then
+    io.stderr:write("[ohcapi] drain failed: " .. tostring(err) .. "\n")
   end
 
   return true

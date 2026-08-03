@@ -1495,34 +1495,51 @@ async fn main() -> anyhow::Result<()> {
                                 // must be durable regardless of whether the
                                 // plugin ran or the link was up.
                                 {
-                                    // The Lua plugin is named `wpa_sec`
-                                    // (underscore), but its queue file must be
-                                    // `wpa-sec.tsv` (hyphen) to match the
+                                    // Each service wants a DIFFERENT artifact,
+                                    // so they cannot share one enqueue call:
+                                    //
+                                    // * wpa-sec runs its own extraction
+                                    //   server-side and wants the raw
+                                    //   `.pcapng`.
+                                    // * OnlineHashCrack takes hashcat 22000
+                                    //   lines directly, so it wants the
+                                    //   already-validated `.hc22000`. Queuing
+                                    //   the pcap for it would upload a file
+                                    //   its API cannot parse.
+                                    //
+                                    // wigle is deliberately absent: it uploads
+                                    // neither file. It builds a CSV row from a
+                                    // *live gpsd fix taken at the moment of
+                                    // capture*, which no longer exists by the
+                                    // time a queue drains, so it spools its own
+                                    // rows instead (see wigle.lua).
+                                    //
+                                    // Note the plugin is named `wpa_sec`
+                                    // (underscore) but its queue file is
+                                    // `wpa-sec.tsv` (hyphen), matching the
                                     // service's own name and the existing
-                                    // `/var/lib/pwnghost/wpa-sec/` directory
-                                    // -- Task 4's Lua globals take the queue
-                                    // name, `"wpa-sec"`.
-                                    let services: Vec<&str> = ["wpa_sec", "wigle", "ohcapi"]
-                                        .iter()
-                                        .filter(|name| {
-                                            config
-                                                .plugins
-                                                .get(**name)
-                                                .map(|p| p.enabled)
-                                                .unwrap_or(false)
-                                        })
-                                        .map(|name| match *name {
-                                            "wpa_sec" => "wpa-sec",
-                                            other => other,
-                                        })
-                                        .collect();
-                                    if !services.is_empty() {
+                                    // `/var/lib/pwnghost/wpa-sec/` directory.
+                                    let enabled = |plugin: &str| {
+                                        config
+                                            .plugins
+                                            .get(plugin)
+                                            .map(|p| p.enabled)
+                                            .unwrap_or(false)
+                                    };
+                                    let queue_dir = std::path::Path::new(UPLOAD_QUEUE_DIR);
+                                    for (plugin, service, artifact) in [
+                                        ("wpa_sec", "wpa-sec", hs.pcapng_path.as_str()),
+                                        ("ohcapi", "ohcapi", hs.hashcat_path.as_str()),
+                                    ] {
+                                        if !enabled(plugin) {
+                                            continue;
+                                        }
                                         if let Err(e) = pwncore::upload_queue::enqueue_for_services(
-                                            std::path::Path::new(UPLOAD_QUEUE_DIR),
-                                            &services,
-                                            &hs.pcapng_path,
+                                            queue_dir,
+                                            &[service],
+                                            artifact,
                                         ) {
-                                            warn!("upload queue enqueue failed: {}", e);
+                                            warn!("upload queue enqueue failed for {service}: {e}");
                                         }
                                     }
                                 }
