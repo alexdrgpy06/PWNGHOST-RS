@@ -18,6 +18,7 @@
 - **Never claim hardware verification without on-device evidence.** Tasks that can only be confirmed on a Pi are marked `[HW]` and their commits must not describe them as verified.
 - **Durable state lives under `/var/lib/pwnghost/`**, never `/var/tmp/pwnghost` (10 MB zram) or `/var/log/pwnghost` (50 MB zram).
 - **Atomic file replacement uses tmp+rename within the same directory.** A rename across a filesystem boundary fails with `EXDEV`; this project has already been bitten by exactly that in the capture pipeline.
+- **Never swallow a load error into an empty store.** `UploadQueue::load` and `Potfile::load` already return `Ok(empty)` when the file does not exist, so the *only* errors they can return are genuine I/O failures. Writing `load(p).unwrap_or_else(|_| empty(p))` therefore adds nothing except this: a transient read error (a stale root-owned file from an overlay flash — a bug class this repo has hit before) silently discards the entire backlog, and the next `persist()` overwrites the file with just the newest row. Propagate the error instead (`?`, or `.map_err(mlua::Error::external)?` inside an mlua closure). This applies at **every** call site in Tasks 3, 4, 7, 10 and 15.
 - **E-ink refreshes stay event-driven.** No timer-driven redraw. A previous per-tick animated variant flashed the panel too hard on real hardware and was reverted.
 - **Commit trailers:** do **not** add `Co-Authored-By` or `Claude-Session` trailers. This repo's convention omits them.
 

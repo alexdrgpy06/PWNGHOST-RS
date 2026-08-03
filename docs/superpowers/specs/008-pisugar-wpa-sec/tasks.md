@@ -703,16 +703,40 @@ pub fn queue_path(dir: &Path, service: &str) -> PathBuf {
 /// would interrupt capture handling -- individual service failures are
 /// collected and returned, but the caller logs rather than aborts.
 pub fn enqueue_for_services(dir: &Path, services: &[&str], capture_path: &str) -> Result<()> {
+    // Validate once, up front, before any per-service side effect. `enqueue`
+    // returns false for both "already present" and "malformed", so checking
+    // here is the only way the caller can learn which happened.
+    if capture_path.is_empty() || capture_path.contains(['\t', '\n', '\r']) {
+        anyhow::bail!("refusing malformed capture path {capture_path:?}");
+    }
+
+    // One bad service file must not cost every other service its record of
+    // the same capture, so a failure is collected and the loop continues.
+    let mut failures: Vec<String> = Vec::new();
     for service in services {
         let path = queue_path(dir, service);
-        let mut queue = UploadQueue::load(&path).unwrap_or_else(|_| UploadQueue::empty(&path));
-        if queue.enqueue(capture_path) {
-            queue.persist()?;
-        } else if !path.exists() {
-            queue.persist()?;
+        // NOT `unwrap_or_else(|_| empty())`: `load` already returns Ok(empty)
+        // for a missing file, so the only errors it yields are real I/O
+        // failures -- and swallowing one would discard the whole backlog and
+        // then overwrite it with a single row.
+        let mut queue = match UploadQueue::load(&path) {
+            Ok(q) => q,
+            Err(e) => {
+                failures.push(format!("{service}: load failed: {e}"));
+                continue;
+            }
+        };
+        let newly_added = queue.enqueue(capture_path);
+        if (newly_added || !path.exists()) && let Err(e) = queue.persist() {
+            failures.push(format!("{service}: persist failed: {e}"));
         }
     }
-    Ok(())
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("upload queue enqueue failures: {}", failures.join("; "))
+    }
 }
 ```
 
@@ -929,7 +953,7 @@ Add to `crates/agent/src/plugins.rs`, inside `impl LuaPlugin`:
             move |_, (service, max): (String, usize)| -> mlua::Result<Vec<String>> {
                 let path = queue_path(&dir, &service);
                 let mut queue =
-                    UploadQueue::load(&path).unwrap_or_else(|_| UploadQueue::empty(&path));
+                    UploadQueue::load(&path).map_err(mlua::Error::external)?;
                 let claimed = queue.claim(max, now_unix());
                 if !claimed.is_empty() {
                     if let Err(e) = queue.persist() {
@@ -950,7 +974,7 @@ Add to `crates/agent/src/plugins.rs`, inside `impl LuaPlugin`:
                 };
                 let qpath = queue_path(&dir, &service);
                 let mut queue =
-                    UploadQueue::load(&qpath).unwrap_or_else(|_| UploadQueue::empty(&qpath));
+                    UploadQueue::load(&qpath).map_err(mlua::Error::external)?;
                 queue.mark(&path, status, &note);
                 if let Err(e) = queue.persist() {
                     tracing::warn!("queue_mark persist failed for {}: {}", service, e);
@@ -1019,7 +1043,7 @@ Add to `crates/agent/src/plugins.rs`, inside `impl LuaPlugin`:
                 };
                 let qpath = queue_path(&dir, &service);
                 let mut queue =
-                    UploadQueue::load(&qpath).unwrap_or_else(|_| UploadQueue::empty(&qpath));
+                    UploadQueue::load(&qpath).map_err(mlua::Error::external)?;
                 queue.mark(&path, status, &body);
                 if let Err(e) = queue.persist() {
                     tracing::warn!("queue_report persist failed for {}: {}", service, e);
