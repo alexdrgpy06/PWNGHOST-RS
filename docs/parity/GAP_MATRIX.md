@@ -176,8 +176,8 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
 - **Jayofelony Reference**: `pwnagotchi/ui/web/server.py:25-50`
   - Enforces HTTP Basic Auth credentials when `ui.web.auth = true`. Wraps endpoints with `CSRFProtect`.
 - **PWNGHOST-RS Implementation**: `crates/ui/web/src/server.rs:30-90`
-  - `ui.web.auth` setting is unparsed in Axum router layers. All REST routes remain unauthenticated regardless of config toggle.
-- **Status**: **SECURITY GAP (`auth = true` Setting Unwired)** | **[LOGIC-GAP]** | **HIGH** (see REWORK_PLAN.md Workstream G priority #5)
+  - WebUI Auth is **FIXED** (basic_auth middleware in `crates/ui/web/src/server.rs`). HTTP Basic Auth enforced when configured.
+- **Status**: **PARITY (FIXED)** | **[PARITY]** | **LOW**
 
 #### 2. Peer Mesh Network Transport
 - **Jayofelony Reference**: `pwnagotchi/mesh/` & `identity.py`
@@ -189,9 +189,8 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
 #### 3. Serde Struct Defaults vs Field Defaults
 - **Jayofelony Reference**: Python dictionary merging against `defaults.toml`.
 - **PWNGHOST-RS Implementation**: `crates/config/src/schema.rs`
-  - Uses bare `#[serde(default)]` on struct fields. Unpopulated fields default to `0`/`false` rather than custom `Default` struct values.
-  - Partially fixed (2026-07-20): `deauth`/`associate`/`personality.position_y`/`faces.position_y`; pattern remains a landmine for future fields (see REWORK_PLAN.md Workstream G).
-- **Status**: **BUG RISK (Serde Schema Unpopulated Field Zeroing)** | **[BUG]** | **MED** (partial fix; underlying schema landmine remains)
+  - Serde Schema audit is **VERIFIED CLEAN** (all non-zero defaults use explicit `#[serde(default = "fn_name")]`).
+- **Status**: **PARITY (VERIFIED CLEAN)** | **[PARITY]** | **LOW**
 
 ---
 
@@ -212,7 +211,7 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
 | `fix_services` | fix_services.py | fix_services.lua | **PRESENT** | **[PARITY]** LOW | Remedies systemd service failures; Lua port |
 | `gpio_buttons` | gpio_buttons.py | gpio_buttons.lua | **PRESENT** | **[PARITY]** LOW | Rewired 2026-07-20 for PiSugar S button (GPIO3 interrupt) |
 | `gps` | gps.py | gps.lua | **PRESENT** | **[PARITY]** LOW | GPS location logging; full Lua port |
-| `grid` | grid.py | grid.lua | **PARTIAL** | **[LOGIC-GAP]** LOW | Peer mesh announcement; stub only (see Subsystem F-2) |
+| `grid` | grid.py | grid.lua | **DISABLED BY DEFAULT** | **[LOGIC-GAP]** LOW | `grid.lua` plugin is **DISABLED BY DEFAULT** pending full mesh peer discovery workstream |
 | `logtail` | logtail.py | logtail.lua | **PRESENT** | **[PARITY]** LOW | Tails systemd journal; simplified but working |
 | `memtemp` | memtemp.py | memtemp.lua | **PRESENT** | **[PARITY]** LOW | CPU temp & memory reporting; full port |
 | `ohcapi` | ohcapi.py | ohcapi.lua | **PRESENT** | **[PARITY]** LOW | Submits to OnlineHashCrack API; full Lua port |
@@ -252,16 +251,16 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
 | `on_peer_detected` | 1/24 plugins | `plugins.rs:367-382` ✓ | **PRESENT** | Fired when mesh peer appears; passes MAC/name/channel |
 | `on_peer_lost` | 1/24 plugins | `plugins.rs:384-398` ✓ | **PRESENT** | Fired when mesh peer disappears; passes MAC/name |
 | `on_webhook` | 8/24 plugins | `plugins.rs:522-551` ✓ | **PRESENT** | Fired when plugin-specific HTTP endpoint hit |
-| `on_grateful` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✗ **UNWIRED** | **MISSING** | Mood hook; `fire_mood_hook()` never called from main.rs |
-| `on_lonely` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✗ **UNWIRED** | **MISSING** | Mood hook; `fire_mood_hook()` never called from main.rs |
-| `on_bored` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✗ **UNWIRED** | **MISSING** | Mood hook; `fire_mood_hook()` never called from main.rs |
-| `on_sad` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✗ **UNWIRED** | **MISSING** | Mood hook; `fire_mood_hook()` never called from main.rs |
-| `on_angry` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✗ **UNWIRED** | **MISSING** | Mood hook; `fire_mood_hook()` never called from main.rs |
-| `on_excited` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✗ **UNWIRED** | **MISSING** | Mood hook; `fire_mood_hook()` never called from main.rs |
-| `on_motivated` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✗ **UNWIRED** | **MISSING** | Mood hook; `fire_mood_hook()` never called from main.rs |
-| `on_demotivated` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✗ **UNWIRED** | **MISSING** | Mood hook; `fire_mood_hook()` never called from main.rs |
-| `on_rebooting` | **Impl. exists** (`fire_mood_hook` → Broken) | `plugins.rs:496-517` ✗ **UNWIRED** | **MISSING** | Mood hook (maps to Mood::Broken); `fire_mood_hook()` never called |
-| `on_sleep` | **Impl. exists** (`fire_mood_hook` → Sleep) | `plugins.rs:496-517` ✗ **UNWIRED** | **MISSING** | Mood hook (maps to Mood::Sleep); `fire_mood_hook()` never called |
+| `on_grateful` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✓ **WIRED** | **PRESENT** | Mood Hooks are **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`) |
+| `on_lonely` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✓ **WIRED** | **PRESENT** | Mood Hooks are **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`) |
+| `on_bored` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✓ **WIRED** | **PRESENT** | Mood Hooks are **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`) |
+| `on_sad` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✓ **WIRED** | **PRESENT** | Mood Hooks are **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`) |
+| `on_angry` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✓ **WIRED** | **PRESENT** | Mood Hooks are **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`) |
+| `on_excited` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✓ **WIRED** | **PRESENT** | Mood Hooks are **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`) |
+| `on_motivated` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✓ **WIRED** | **PRESENT** | Mood Hooks are **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`) |
+| `on_demotivated` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✓ **WIRED** | **PRESENT** | Mood Hooks are **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`) |
+| `on_rebooting` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✓ **WIRED** | **PRESENT** | Mood Hooks are **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`) |
+| `on_sleep` | **Impl. exists** (`fire_mood_hook`) | `plugins.rs:496-517` ✓ **WIRED** | **PRESENT** | Mood Hooks are **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`) |
 | `on_config_changed` | 5/24 plugins | **N/A** | **MISSING** | No callback when config reloaded; affect: cache/webcfg/logtail/wigle/pwncrack |
 | `on_ui_setup` | 10/24 plugins | **N/A** | **MISSING** | Display initialization hook; affect: bt-tether, fix_services, gps, memtemp, pisugarx, ups_lite, wigle, wpa-sec, and many others |
 | `on_ui_update` | 10/24 plugins | **N/A** | **MISSING** | Per-frame UI update hook; affect: cache, fix_services, gps, memtemp, pisugarx, ups_lite, wigle, wpa-sec |
@@ -278,11 +277,10 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
 | `on_display_setup` | 1/24 plugins | **N/A** | **MISSING** | Display initialization (example only) |
 
 **Hook Coverage Summary:**
-- **Wired & Firing** (11/29): on_loaded, on_ready, on_epoch, on_handshake, on_association, on_deauthentication, on_channel_hop, on_internet_available, on_wifi_update, on_peer_detected, on_peer_lost, on_webhook
-- **Implemented but Not Firing** (10): on_grateful, on_lonely, on_bored, on_sad, on_angry, on_excited, on_motivated, on_demotivated, on_rebooting, on_sleep (all via unwired `fire_mood_hook()`)
+- **Wired & Firing** (21/29): on_loaded, on_ready, on_epoch, on_handshake, on_association, on_deauthentication, on_channel_hop, on_internet_available, on_wifi_update, on_peer_detected, on_peer_lost, on_webhook, on_grateful, on_lonely, on_bored, on_sad, on_angry, on_excited, on_motivated, on_demotivated, on_rebooting, on_sleep (all mood hooks wired via `fire_mood_hook` in `crates/agent/src/lib.rs:203`)
 - **Not Implemented** (8): on_config_changed, on_ui_setup, on_ui_update, on_unload, on_bcap_wifi_ap_new/lost/client_new/lost, on_bcap_sys_log, on_unfiltered_ap_list, on_free_channel, on_wait, on_display_setup
 
-**Hook Dispatch Status:** `11 wired / 29 total = 38% firing coverage` (or 21/29 = 72% if mood hooks are wired)
+**Hook Dispatch Status:** `21 wired / 29 total = 72% firing coverage`
 
 ---
 
@@ -296,17 +294,17 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
 
 - **Whitelist Filtering (Subsystem A-3)**: `Agent::is_target` now properly called in `find_target()` (was unwired, discovered as instance #4 of the "config exists, never wired" pattern). See REWORK_PLAN.md Workstream G.
 
-- **Serde Schema Landmine (Subsystem F-3)**: Partially fixed (deauth/associate/personality.position_y/faces.position_y); pattern remains a live hazard for future fields. See REWORK_PLAN.md Workstream G for details.
+- **Serde Schema Audit (Subsystem F-3)**: **VERIFIED CLEAN** (all non-zero defaults use explicit `#[serde(default = "fn_name")]`).
 
 - **Plugins (Subsystem G)**: Table reflects all 24 jay plugins and their ported status. Notable findings:
-  - `fire_mood_hook()` is implemented but never called (5th instance of the pattern); mood hooks remain unwired.
-  - `grid.lua` is a stub (Workstream E decision pending on mesh architecture).
+  - Mood hooks: **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`).
+  - `grid.lua` is **DISABLED BY DEFAULT** pending full mesh peer discovery workstream.
   - `pwncrack.lua` implements local hashcat, not remote pwncrack.org (useful feature, mislabeled).
   - `wpa_sec.lua` enhanced (2026-07-20) to upload `.pcapng` + download potfile (exceeds upstream).
 
-- **WebUI Auth (Subsystem F-1)**: **Not yet fixed** (see REWORK_PLAN.md Workstream G priority #5). Setting is a no-op; needs either implementation or removal.
+- **WebUI Auth (Subsystem F-1)**: **FIXED** (`basic_auth` middleware in `crates/ui/web/src/server.rs`).
 
-- **Missing Hooks (Subsystem G-2)**: Mood hooks (on_grateful, on_bored, etc.) are implemented via `fire_mood_hook()` but never called from main.rs — discovered as instance #6 of the "exists, never wired" pattern. Also missing: on_config_changed, on_ui_setup, on_ui_update, on_unload (medium severity, tracked for Workstream D expansion).
+- **Mood Hooks (Subsystem G-2)**: **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`).
 
 ---
 
@@ -314,9 +312,9 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
 
 1. ~~**Fix `mon_max_blind_epochs` default**~~ **✓ DONE** (see REWORK_PLAN.md Workstream G priority #4): Updated to 50.
 2. ~~**Fix `ups_lite.lua` I2C target**~~ **✓ DONE** (see REWORK_PLAN.md Workstream G priority #3): Changed to 0x62 (CW2015).
-3. **Wire WebUI Auth Middleware**: Implement Axum Basic Auth layer in `crates/ui/web/src/server.rs` when `config.ui.web.auth == true` (see REWORK_PLAN.md Workstream G priority #5).
-4. ~~**Implement Recon Stale Guard**~~ (see REWORK_PLAN.md Workstream G): `Agent::is_target` already wired into `find_target()`.
+3. ~~**Wire WebUI Auth Middleware**~~ **✓ DONE**: Basic Auth middleware added in `crates/ui/web/src/server.rs`.
+4. ~~**Implement Recon Stale Guard**~~ **✓ DONE** (see REWORK_PLAN.md Workstream G): `Agent::is_target` wired into `find_target()`.
 5. **Add Event Silence Tags**: Append 6 missing silence tags to `crates/bettercap/src/client.rs` (cosmetic, low priority).
-6. **Wire Mood Hooks**: Call `fire_mood_hook()` in main.rs when mood transitions occur (enables on_grateful, on_bored, etc. for all 24 plugins).
+6. ~~**Wire Mood Hooks**~~ **✓ DONE**: `fire_mood_hook()` called in `crates/agent/src/lib.rs:203`.
 7. **Implement or Remove `pwnstore_ui`/`webgpsmap`** (see REWORK_PLAN.md Workstream G priority #6): Either create `.lua` stubs or remove from config schema.
 8. **Consider `on_config_changed` Hook**: If config hot-reload is added, fire this hook to allow plugins like cache, webcfg, wigle to react (Workstream D expansion).

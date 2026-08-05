@@ -7,8 +7,9 @@ trigger: /pwnghost-rs
 # /pwnghost-rs — Slash Goal
 
 **Canonical repo:** `I:\PWNGHOST-RS`  
-**Current status:** `cargo test --workspace --lib` green (`191 passed`). Workstream A done.  
-**Top priority:** A-cleanup complete, next is Workstream C: plugins gating + wpa-sec + structured config.
+**Current status:** `cargo test --workspace` green (365+ tests passing across workspace). `cargo clippy --workspace --all-targets` status: 0 warnings, 0 errors.  
+**Architecture:** `main.rs` modularized into `sysinfo`, `internet`, and `display_runner` modules.  
+**Top priority:** Full revamp completed; parity matrix and documentation updated.
 
 ---
 
