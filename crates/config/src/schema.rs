@@ -167,7 +167,6 @@ fn default_plugins() -> HashMap<String, PluginConfig> {
         "auto_backup",
         "cache",
         "fix_services",
-        "grid",
         "webcfg",
     ] {
         plugins.insert(
@@ -197,6 +196,7 @@ fn default_plugins() -> HashMap<String, PluginConfig> {
         "bt_tether",
         "blueducky",
         "gps",
+        "grid",
         "logtail",
         "memtemp",
         "ohcapi",
@@ -1078,6 +1078,19 @@ mod tests {
     }
 
     #[test]
+    fn test_grid_plugin_is_disabled_by_default() {
+        let config = PwnConfig::default();
+        assert!(
+            config.plugins.contains_key("grid"),
+            "grid plugin should exist in config"
+        );
+        assert!(
+            !config.plugins["grid"].enabled,
+            "grid plugin should be disabled by default because mesh peer discovery is a separate workstream"
+        );
+    }
+
+    #[test]
     fn test_default_plugins_opt_in_ones_are_off() {
         // Regression: `default_plugins()` used to enable every plugin
         // unconditionally, silently shipping upload plugins (wpa_sec/
@@ -1093,6 +1106,7 @@ mod tests {
             "bt_tether",
             "blueducky",
             "gps",
+            "grid",
             "pisugarx",
             "ups_lite",
         ] {

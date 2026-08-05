@@ -1,4 +1,8 @@
 //! Lua plugin system
+//!
+//! # Built-in Plugin Notes
+//! - `grid.lua`: Stub reserved for full mesh integration; disabled by default because mesh peer discovery is a separate workstream.
+//! - `pwncrack.lua`: Local hashcat cracking tool (runs local hashcat on captured handshakes rather than contacting a remote service).
 
 use crate::epoch::EpochState;
 use anyhow::Result;
@@ -238,6 +242,10 @@ impl PluginManager {
     /// Exposed so the web layer can enumerate every built-in (loaded or not)
     /// for the plugins page. Keep this list and `default_plugins()` in
     /// `config/src/schema.rs` in sync.
+    ///
+    /// Plugin behavior notes:
+    /// - `grid` (`grid.lua`): Stub reserved for full mesh integration (disabled by default).
+    /// - `pwncrack` (`pwncrack.lua`): Local hashcat cracking tool (runs local hashcat rather than contacting a remote service).
     pub const BUILTINS: &'static [(&'static str, &'static str)] = &[
         ("auto_tune", include_str!("../../lua/auto_tune.lua")),
         ("auto_backup", include_str!("../../lua/auto_backup.lua")),
