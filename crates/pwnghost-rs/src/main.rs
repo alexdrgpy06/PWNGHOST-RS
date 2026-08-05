@@ -6,7 +6,6 @@ use config::load_config;
 use fw_patcher::apply_on_first_boot;
 use radio::RadioManager;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::Arc;
 use tokio::signal;
 use tokio::sync::RwLock;
@@ -18,7 +17,9 @@ use ui::web::WebServer;
 
 mod bootcfg;
 mod buttons;
+mod internet;
 mod pwngrid;
+mod sysinfo;
 
 /// Minimal `sd_notify(3)` client.
 ///
@@ -238,85 +239,6 @@ enum Command {
     },
 }
 
-/// Read the MAC address of `iface` from sysfs, for use as our mesh identity.
-/// Returns the zero address if it can't be read (interface not up yet,
-/// non-Linux dev environment, etc.) - mesh IE encoding still works, it just
-/// advertises an all-zero MAC until the interface is available.
-fn read_iface_mac(iface: &str) -> pwncore::MacAddr {
-    std::fs::read_to_string(format!("/sys/class/net/{iface}/address"))
-        .ok()
-        .and_then(|s| pwncore::MacAddr::from_str(s.trim()).ok())
-        .unwrap_or_default()
-}
-
-/// CPU temperature in Celsius, for the display's resource footer. `None`
-/// if unreadable (no thermal zone, or a non-Linux dev environment).
-fn read_cpu_temp() -> Option<f32> {
-    std::fs::read_to_string("/sys/class/thermal/thermal_zone0/temp")
-        .ok()
-        .and_then(|raw| parse_cpu_temp_millidegrees(&raw))
-}
-
-fn parse_cpu_temp_millidegrees(raw: &str) -> Option<f32> {
-    raw.trim()
-        .parse::<f32>()
-        .ok()
-        .map(|milli_c| milli_c / 1000.0)
-}
-
-/// (used_mb, total_mb) RAM, for the display's resource footer. `(0, 0)` if
-/// `/proc/meminfo` is unreadable.
-fn read_ram_usage_mb() -> (u64, u64) {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .map(|raw| parse_ram_usage_mb(&raw))
-        .unwrap_or((0, 0))
-}
-
-fn parse_ram_usage_mb(meminfo: &str) -> (u64, u64) {
-    let mut total_kb = 0u64;
-    let mut avail_kb = 0u64;
-    for line in meminfo.lines() {
-        if let Some(kb) = parse_meminfo_field_kb(line, "MemTotal:") {
-            total_kb = kb;
-        } else if let Some(kb) = parse_meminfo_field_kb(line, "MemAvailable:") {
-            avail_kb = kb;
-        }
-    }
-    ((total_kb.saturating_sub(avail_kb)) / 1024, total_kb / 1024)
-}
-
-fn parse_meminfo_field_kb(line: &str, prefix: &str) -> Option<u64> {
-    line.strip_prefix(prefix)?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
-}
-
-/// (face, line) for the display's "friend" fields: the strongest-signal
-/// active mesh peer's own mood face, plus signal bars + name +
-/// handshakes shared -- matches real pwnagotchi's
-/// `View.set_closest_peer`/`friend_face`/`friend_name` (same RSSI
-/// thresholds for the 1-4 signal bars, same "peer's own face" idea via
-/// `peer.face()`).
-fn closest_peer_face_and_line(peers: &[pwncore::Peer]) -> Option<(String, String)> {
-    let peer = peers.iter().max_by_key(|p| p.signal)?;
-    let num_bars = if peer.signal >= -67 {
-        4
-    } else if peer.signal >= -70 {
-        3
-    } else if peer.signal >= -80 {
-        2
-    } else {
-        1
-    };
-    let bars: String = "|".repeat(num_bars) + &".".repeat(4 - num_bars);
-    let face = agent::faces::face_for_mood(peer.mood).to_string();
-    let line = format!("{bars} {} {}", peer.name, peer.handshakes_shared);
-    Some((face, line))
-}
-
 /// Choose the face to draw on a given ~1s display tick, animating the gaze
 /// during passive recon the way real pwnagotchi does in its `ui/view.py`
 /// `wait()` loop (alternating LOOK_R/LOOK_L, using the happy gaze variants
@@ -429,54 +351,6 @@ async fn detect_supported_channels() -> Option<Vec<u8>> {
     Some(channels)
 }
 
-/// True if the internet is reachable, tested with a single ICMP echo.
-///
-/// The flag spelling here is Linux/iputils, and that distinction was the cause
-/// of the production watchdog kills. This used to run
-/// `ping -n 1 -w 2000 8.8.8.8`, which is **Windows** `ping` syntax (`-n` =
-/// count, `-w` = milliseconds). On iputils `-n` takes no argument, so `1` was
-/// parsed as the destination and `-w 2000` as a **2000 second** deadline: a
-/// subprocess that sat there for over half an hour whenever the network was
-/// down. It was awaited inline in the display arm of the main `select!` (every
-/// 30 display ticks, so roughly every 30s), which stalled the entire loop --
-/// radio, capture, healer, watchdog notify, everything -- until systemd's
-/// `WatchdogSec=45` fired.
-///
-/// Confirmed on hardware rather than reasoned about: `/var/log/syslog` on the
-/// flashed card shows `pwnghost-rs.service: Watchdog timeout (limit 45s)!`
-/// immediately followed by SIGABRT to *both* pwnghost-rs and a still-running
-/// `ping` child in the same cgroup. The ~30s restart cycle that produced is
-/// also what the e-ink panel was "randomly" flashing about: every restart
-/// re-runs the display init.
-///
-/// Linux spelling: `-c 1` one echo, `-W 2` seconds to wait for that reply,
-/// `-w 3` hard overall deadline, `-n` numeric-only so a wedged DNS resolver
-/// can't block on its own. Belt and braces on top of the correct flags, since
-/// this call sits on the main loop's critical path: an outer tokio timeout, and
-/// `kill_on_drop` so a `ping` that somehow outlives it is reaped instead of
-/// lingering in the cgroup.
-async fn check_internet() -> bool {
-    const INTERNET_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-    let ping = tokio::process::Command::new("ping")
-        .args(["-n", "-c", "1", "-W", "2", "-w", "3", "8.8.8.8"])
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(INTERNET_CHECK_TIMEOUT, ping).await {
-        Ok(Ok(out)) => out.status.success(),
-        Ok(Err(e)) => {
-            debug!("internet check: could not run ping: {}", e);
-            false
-        }
-        Err(_) => {
-            warn!(
-                "internet check: ping exceeded {:?} -- treating as offline",
-                INTERNET_CHECK_TIMEOUT
-            );
-            false
-        }
-    }
-}
-
 /// What a gesture does. Separated from the event so the mapping is testable
 /// without a display, an agent, or a running loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -514,12 +388,12 @@ fn info_screen_rows(
                 ("APS".into(), agent.aps_count().to_string()),
                 (
                     "TEMP".into(),
-                    read_cpu_temp()
+                    sysinfo::read_cpu_temp()
                         .map(|c| format!("{c:.0}C"))
                         .unwrap_or_else(|| "--".into()),
                 ),
                 ("RAM".into(), {
-                    let (used, total) = read_ram_usage_mb();
+                    let (used, total) = sysinfo::read_ram_usage_mb();
                     format!("{used}/{total}MB")
                 }),
             ],
@@ -636,150 +510,6 @@ async fn handle_button_event(
                 .await;
         }
     }
-}
-
-#[cfg(test)]
-mod button_action_tests {
-    use super::*;
-    use crate::buttons::ButtonEvent;
-
-    #[test]
-    fn each_gesture_maps_to_exactly_one_action() {
-        assert_eq!(action_for(ButtonEvent::SingleTap), ButtonAction::CycleScreen);
-        assert_eq!(
-            action_for(ButtonEvent::DoubleTap),
-            ButtonAction::BlueduckyInject
-        );
-        assert_eq!(action_for(ButtonEvent::LongHold), ButtonAction::Shutdown);
-    }
-
-    #[test]
-    fn blueducky_is_on_double_tap_so_a_stray_single_tap_cannot_inject() {
-        // Moving BLE injection off single tap is a safety property, not a
-        // preference: a stray tap must never transmit.
-        assert_ne!(
-            action_for(ButtonEvent::SingleTap),
-            ButtonAction::BlueduckyInject
-        );
-        // Nor may a stray tap power the unit off mid-session.
-        assert_ne!(action_for(ButtonEvent::SingleTap), ButtonAction::Shutdown);
-    }
-}
-
-/// Decides when to fire the `on_internet_available` plugin hook.
-///
-/// This was previously a bare rising-edge check (`online && !was_online`)
-/// living inside the display branch of the main loop. Two consequences: a
-/// headless unit never fired the hook at all, and a unit that booted online
-/// and stayed online fired it exactly once per session -- so every handshake
-/// captured after that moment was never drained. Plugins that drain a backlog
-/// need the hook on a cadence, not on a transition.
-#[derive(Debug, Default)]
-struct InternetTrigger {
-    last_fired: Option<u64>,
-    was_online: bool,
-}
-
-/// How often the hook fires while connectivity persists.
-const INTERNET_HOOK_CADENCE_SECS: u64 = 60;
-
-impl InternetTrigger {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    /// `now_secs` is monotonic seconds since process start.
-    fn should_fire(&mut self, online: bool, now_secs: u64) -> bool {
-        if !online {
-            self.was_online = false;
-            return false;
-        }
-        // Regaining connectivity fires immediately rather than waiting out the
-        // remaining cadence -- the backlog has been accumulating while offline.
-        let regained = !self.was_online;
-        self.was_online = true;
-        let due = match self.last_fired {
-            None => true,
-            Some(last) => regained || now_secs.saturating_sub(last) >= INTERNET_HOOK_CADENCE_SECS,
-        };
-        if due {
-            self.last_fired = Some(now_secs);
-        }
-        due
-    }
-}
-
-#[cfg(test)]
-mod internet_trigger_tests {
-    use super::*;
-
-    #[test]
-    fn hook_fires_on_first_online_check() {
-        let mut state = InternetTrigger::new();
-        assert!(state.should_fire(true, 0));
-    }
-
-    #[test]
-    fn hook_keeps_firing_while_online_at_the_configured_cadence() {
-        let mut state = InternetTrigger::new();
-        assert!(state.should_fire(true, 0));
-        assert!(!state.should_fire(true, 30), "too soon");
-        // The case the old rising-edge gate never handled, and the reason
-        // sustained connectivity drained nothing.
-        assert!(state.should_fire(true, 60));
-    }
-
-    #[test]
-    fn hook_never_fires_while_offline() {
-        let mut state = InternetTrigger::new();
-        assert!(!state.should_fire(false, 0));
-        assert!(!state.should_fire(false, 10_000));
-    }
-
-    #[test]
-    fn going_offline_then_online_fires_immediately_rather_than_waiting_out_the_cadence() {
-        let mut state = InternetTrigger::new();
-        assert!(state.should_fire(true, 0));
-        assert!(!state.should_fire(false, 10));
-        assert!(state.should_fire(true, 20));
-    }
-}
-
-/// CPU temperature in Celsius from the kernel thermal zone (Linux/Pi). Returns
-/// `None` off-device (e.g. the Windows dev host) or if the sysfs node is
-/// absent -- the info band then just omits the temp. Cheap: one small file
-/// read, only called on the ~1s display tick in image-face mode.
-fn read_cpu_temp_c() -> Option<f32> {
-    let raw = std::fs::read_to_string("/sys/class/thermal/thermal_zone0/temp").ok()?;
-    let milli: f32 = raw.trim().parse().ok()?;
-    Some(milli / 1000.0)
-}
-
-/// 1-minute CPU load average from `/proc/loadavg` (Linux/Pi). `None` off-device.
-fn read_loadavg1() -> Option<f32> {
-    let raw = std::fs::read_to_string("/proc/loadavg").ok()?;
-    raw.split_whitespace().next()?.parse().ok()
-}
-
-/// Used-memory percentage from `/proc/meminfo` (`(Total-Available)/Total`).
-/// `None` off-device or if the fields are absent.
-fn read_mem_percent() -> Option<f32> {
-    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let mut total: Option<f32> = None;
-    let mut avail: Option<f32> = None;
-    for line in raw.lines() {
-        let mut it = line.split_whitespace();
-        match it.next() {
-            Some("MemTotal:") => total = it.next().and_then(|v| v.parse().ok()),
-            Some("MemAvailable:") => avail = it.next().and_then(|v| v.parse().ok()),
-            _ => {}
-        }
-    }
-    let (total, avail) = (total?, avail?);
-    if total <= 0.0 {
-        return None;
-    }
-    Some((total - avail) / total * 100.0)
 }
 
 /// Short action code for the e-ink mode slot from the blueducky state
@@ -1312,7 +1042,7 @@ async fn main() -> anyhow::Result<()> {
     // `MeshManager` is fully implemented and unit-tested; wiring a real
     // IE-capture source later just means calling
     // `update_peer()` from that source.
-    let our_mac = read_iface_mac(&config.main.iface);
+    let our_mac = sysinfo::read_iface_mac(&config.main.iface);
     let mesh_manager = agent::MeshManager::new(our_mac, config.main.name.clone());
 
     // Start web server in background
@@ -1407,7 +1137,7 @@ async fn main() -> anyhow::Result<()> {
     let mut last_display = DisplaySnap::default();
     let mut display_force = 0u32;
     let mut was_online = false;
-    let mut internet_trigger = InternetTrigger::new();
+    let mut internet_trigger = internet::InternetTrigger::new();
     let mut previous_peers: Vec<(String, String)> = Vec::new();
 
     // Main-loop liveness, pinged to systemd from a dedicated task below rather
@@ -1956,8 +1686,8 @@ async fn main() -> anyhow::Result<()> {
                 let mood_str = format!("{:?}", agent.current_mood());
                 let phrase = agent.current_phrase().to_string();
                 let aps_count = agent.aps_count();
-                let cpu_temp = read_cpu_temp();
-                let (ram_used_mb, ram_total_mb) = read_ram_usage_mb();
+                let cpu_temp = sysinfo::read_cpu_temp();
+                let (ram_used_mb, ram_total_mb) = sysinfo::read_ram_usage_mb();
                 // Cache the face for the faster, decoupled display-refresh
                 // tick below -- `agent.tick()` (which produced it) also
                 // advances epoch state, so it can't be safely re-derived
@@ -2206,7 +1936,7 @@ async fn main() -> anyhow::Result<()> {
                 // Connectivity check, deliberately OUTSIDE the `display` guard:
                 // a headless unit still has to drain its upload backlog.
                 if display_tick.is_multiple_of(30) {
-                    let online = check_internet().await;
+                    let online = internet::check_internet().await;
                     if online && !was_online {
                         info!("Internet available");
                     }
@@ -2261,7 +1991,7 @@ async fn main() -> anyhow::Result<()> {
                     // peers can plausibly change, and it must stay well inside
                     // the watchdog budget.
                     let peers = latest_peers.clone();
-                    let friend = closest_peer_face_and_line(&peers);
+                    let friend = sysinfo::closest_peer_face_and_line(&peers);
                     // Animate the gaze during passive recon so the idle
                     // screen moves every second like real pwnagotchi,
                     // instead of freezing on `latest_face` until the next
@@ -2301,13 +2031,13 @@ async fn main() -> anyhow::Result<()> {
                     // image faces are on.
                     let info_line: Option<String> = if config.ui.faces.png {
                         let mut lines: Vec<String> = Vec::new();
-                        if let Some(load) = read_loadavg1() {
+                        if let Some(load) = sysinfo::read_loadavg1() {
                             lines.push(format!("CPU {load:.2}"));
                         }
-                        if let Some(mem) = read_mem_percent() {
+                        if let Some(mem) = sysinfo::read_mem_percent() {
                             lines.push(format!("MEM {mem:.0}%"));
                         }
-                        if let Some(t) = read_cpu_temp_c() {
+                        if let Some(t) = sysinfo::read_cpu_temp_c() {
                             lines.push(format!("TMP {t:.0}C"));
                         }
                         if lines.is_empty() {
@@ -2516,82 +2246,29 @@ fn format_uptime(secs: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+mod button_action_tests {
     use super::*;
+    use crate::buttons::ButtonEvent;
 
     #[test]
-    fn test_parse_cpu_temp_millidegrees() {
-        assert_eq!(parse_cpu_temp_millidegrees("45123\n"), Some(45.123));
-        assert_eq!(parse_cpu_temp_millidegrees("not a number"), None);
-        assert_eq!(parse_cpu_temp_millidegrees(""), None);
-    }
-
-    #[test]
-    fn test_closest_peer_face_and_line_none_when_no_peers() {
-        assert_eq!(closest_peer_face_and_line(&[]), None);
-    }
-
-    #[test]
-    fn test_closest_peer_face_and_line_picks_strongest_signal() {
-        let mut weak = pwncore::Peer::new(pwncore::MacAddr::default(), "far".to_string(), 6, -85);
-        weak.handshakes_shared = 1;
-        let mut strong =
-            pwncore::Peer::new(pwncore::MacAddr::default(), "close".to_string(), 6, -60);
-        strong.handshakes_shared = 5;
-        let (_face, line) = closest_peer_face_and_line(&[weak, strong]).unwrap();
-        assert!(line.contains("close"));
-        assert!(line.contains('5'));
-        assert!(
-            line.starts_with("||||"),
-            "strong signal should show 4 bars: {line}"
-        );
-    }
-
-    #[test]
-    fn test_closest_peer_face_and_line_weak_signal_shows_one_bar() {
-        let peer = pwncore::Peer::new(pwncore::MacAddr::default(), "far".to_string(), 1, -90);
-        let (_face, line) = closest_peer_face_and_line(&[peer]).unwrap();
-        assert!(
-            line.starts_with("|..."),
-            "weak signal should show 1 bar: {line}"
-        );
-    }
-
-    #[test]
-    fn test_parse_meminfo_field_kb() {
+    fn each_gesture_maps_to_exactly_one_action() {
+        assert_eq!(action_for(ButtonEvent::SingleTap), ButtonAction::CycleScreen);
         assert_eq!(
-            parse_meminfo_field_kb("MemTotal:         474088 kB", "MemTotal:"),
-            Some(474088)
+            action_for(ButtonEvent::DoubleTap),
+            ButtonAction::BlueduckyInject
         );
-        assert_eq!(
-            parse_meminfo_field_kb("MemAvailable:     356792 kB", "MemAvailable:"),
-            Some(356792)
-        );
-        assert_eq!(
-            parse_meminfo_field_kb("MemTotal:         474088 kB", "Cached:"),
-            None
-        );
+        assert_eq!(action_for(ButtonEvent::LongHold), ButtonAction::Shutdown);
     }
 
     #[test]
-    fn test_parse_ram_usage_mb() {
-        let meminfo = "\
-MemTotal:         474088 kB
-MemFree:          200000 kB
-MemAvailable:     356792 kB
-Buffers:           10000 kB
-";
-        let (used_mb, total_mb) = parse_ram_usage_mb(meminfo);
-        // 474088 - 356792 = 117296 kB -> 114 MB (integer division)
-        assert_eq!(used_mb, 114);
-        // 474088 kB / 1024 = 462 MB (integer division)
-        assert_eq!(total_mb, 462);
-    }
-
-    #[test]
-    fn test_parse_ram_usage_mb_missing_fields_yields_zero() {
-        let (used_mb, total_mb) = parse_ram_usage_mb("SomeOtherField: 123 kB\n");
-        assert_eq!(used_mb, 0);
-        assert_eq!(total_mb, 0);
+    fn blueducky_is_on_double_tap_so_a_stray_single_tap_cannot_inject() {
+        // Moving BLE injection off single tap is a safety property, not a
+        // preference: a stray tap must never transmit.
+        assert_ne!(
+            action_for(ButtonEvent::SingleTap),
+            ButtonAction::BlueduckyInject
+        );
+        // Nor may a stray tap power the unit off mid-session.
+        assert_ne!(action_for(ButtonEvent::SingleTap), ButtonAction::Shutdown);
     }
 }
