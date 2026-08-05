@@ -17,9 +17,12 @@ use ui::web::WebServer;
 
 mod bootcfg;
 mod buttons;
+mod display_runner;
 mod internet;
 mod pwngrid;
 mod sysinfo;
+
+use display_runner::{animated_mood, blueducky_mode_code, render_info_screen};
 
 /// Minimal `sd_notify(3)` client.
 ///
@@ -69,11 +72,7 @@ mod sd_notify {
     }
 }
 
-/// Durable upload-queue directory. On the SD card, never the 10 MB zram data
-/// mount -- a queue that does not survive a power cut is not a queue.
-const UPLOAD_QUEUE_DIR: &str = "/var/lib/pwnghost/uploads";
-/// Merged wpa-sec cracked-credential store (see `pwncore::potfile`).
-const WPA_SEC_POTFILE: &str = "/var/lib/pwnghost/wpa-sec/potfile";
+use pwnghost_rs::{UPLOAD_QUEUE_DIR, WPA_SEC_POTFILE};
 
 /// Main-loop liveness tracking for the systemd watchdog.
 ///
@@ -239,45 +238,6 @@ enum Command {
     },
 }
 
-/// Choose the face to draw on a given ~1s display tick, animating the gaze
-/// during passive recon the way real pwnagotchi does in its `ui/view.py`
-/// `wait()` loop (alternating LOOK_R/LOOK_L, using the happy gaze variants
-/// when in a good mood). This is most of what makes the idle screen feel
-/// alive; the agent's own epoch/mood cycle runs far slower than 1s, so
-/// without animating here the face would freeze between epochs.
-///
-/// Only the passive/neutral recon moods animate. Genuine event moods -- a
-/// capture (Happy/Excited/Grateful), Sad/Angry/Lonely/Bored, uploading, a
-/// friend greeting, sleeping -- are returned unchanged (as `base_face`,
-/// the real mood face cached from the last epoch tick) because they carry
-/// meaning the scan animation must not paint over.
-/// The mood to draw for the current frame. Deliberately does NOT animate the
-/// gaze per display tick: real pwnagotchi on an e-ink panel runs `ui.fps = 0`,
-/// which only redraws on major state changes (its own startup logs even warn
-/// "ui.fps is 0, the display will only update for major changes"). The
-/// per-second LOOK_R<->LOOK_L animation this used to do refreshed the panel
-/// every second, which on real hardware reads as constant flashing/"going too
-/// hard" and accelerates e-ink wear/ghosting -- not what the stock unit does.
-/// The face now changes only when the agent's mood/state actually changes
-/// (an epoch's gaze, an attack, a capture, a mood shift), so the display stays
-/// calm and event-driven; liveliness comes from the device actually doing
-/// things, not from cosmetic per-tick animation.
-fn animated_mood(mood: pwncore::Mood, _tick: u64, _good_mood: bool) -> pwncore::Mood {
-    mood
-}
-
-fn animated_face(
-    _mood: pwncore::Mood,
-    base_face: &'static str,
-    _tick: u64,
-    _good_mood: bool,
-) -> &'static str {
-    // Event-driven, calm (see `animated_mood`): draw the mood's current face
-    // unchanged. `base_face` is the face cached from the last agent tick, which
-    // only changes on a real mood/state transition.
-    base_face
-}
-
 /// The 2.4 GHz channels this machine's wifi hardware reports as usable, in
 /// ascending order, or `None` if that can't be determined.
 ///
@@ -370,108 +330,6 @@ fn action_for(event: buttons::ButtonEvent) -> ButtonAction {
     }
 }
 
-/// Build the labelled rows for one info screen.
-///
-/// `Screen::Face` returns `None`: it is drawn by the main frame renderer, not
-/// here, and the two share no layout.
-fn info_screen_rows(
-    screen: ui::display::screens::Screen,
-    agent: &agent::Agent,
-) -> Option<(&'static str, Vec<(String, String)>)> {
-    use ui::display::screens::Screen;
-    match screen {
-        Screen::Face => None,
-        Screen::Session => Some((
-            "SESSION",
-            vec![
-                ("UP".into(), format_uptime(agent.start.elapsed().as_secs())),
-                ("APS".into(), agent.aps_count().to_string()),
-                (
-                    "TEMP".into(),
-                    sysinfo::read_cpu_temp()
-                        .map(|c| format!("{c:.0}C"))
-                        .unwrap_or_else(|| "--".into()),
-                ),
-                ("RAM".into(), {
-                    let (used, total) = sysinfo::read_ram_usage_mb();
-                    format!("{used}/{total}MB")
-                }),
-            ],
-        )),
-        Screen::Network => Some((
-            "NETWORK",
-            vec![
-                ("WLAN".into(), iface_addr("wlan0").unwrap_or("--".into())),
-                ("USB".into(), iface_addr("usb0").unwrap_or("--".into())),
-            ],
-        )),
-        Screen::WpaSec => {
-            let qpath = pwncore::upload_queue::queue_path(
-                std::path::Path::new(UPLOAD_QUEUE_DIR),
-                "wpa-sec",
-            );
-            // A read failure here is cosmetic -- show dashes rather than
-            // refusing to draw the screen at all.
-            let counts = pwncore::upload_queue::UploadQueue::load(&qpath)
-                .map(|q| q.counts())
-                .unwrap_or_default();
-            let pot = pwncore::potfile::Potfile::load(std::path::Path::new(WPA_SEC_POTFILE)).ok();
-            let latest = pot
-                .as_ref()
-                .and_then(|p| p.latest())
-                .map(|e| format!("{} {}", e.ssid, e.password))
-                .unwrap_or_else(|| "none yet".into());
-            let cracked = pot.as_ref().map(|p| p.entries().len()).unwrap_or(0);
-            Some((
-                "WPA-SEC",
-                vec![
-                    ("QUEUE".into(), format!("{} pending", counts.pending)),
-                    (
-                        "SENT".into(),
-                        format!("{} ok {} rej", counts.done, counts.rejected),
-                    ),
-                    ("CRACKED".into(), cracked.to_string()),
-                    ("LATEST".into(), latest),
-                ],
-            ))
-        }
-    }
-}
-
-/// First IPv4 address of an interface, for the network screen.
-fn iface_addr(name: &str) -> Option<String> {
-    let out = std::process::Command::new("ip")
-        .args(["-4", "-o", "addr", "show", name])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.split_whitespace()
-        .skip_while(|t| *t != "inet")
-        .nth(1)
-        .map(|cidr| cidr.split('/').next().unwrap_or(cidr).to_string())
-}
-
-/// Draw one info screen and push it to the panel. `Screen::Face` is a no-op
-/// here; the main display tick redraws the face.
-async fn render_info_screen(
-    display: &ui::display::Display,
-    screen: ui::display::screens::Screen,
-    agent: &agent::Agent,
-) {
-    let Some((title, rows)) = info_screen_rows(screen, agent) else {
-        return;
-    };
-    if let Err(e) = display.draw_info_screen(title, &rows).await {
-        warn!("info screen render failed: {}", e);
-        return;
-    }
-    // Full refresh, not partial: an info screen replaces the face entirely,
-    // and a partial update would ghost the old frame underneath it.
-    if let Err(e) = display.update(false).await {
-        warn!("info screen update failed: {}", e);
-    }
-}
-
 /// Run the action bound to a button gesture.
 async fn handle_button_event(
     event: buttons::ButtonEvent,
@@ -509,35 +367,6 @@ async fn handle_button_event(
                 .status()
                 .await;
         }
-    }
-}
-
-/// Short action code for the e-ink mode slot from the blueducky state
-/// file, but ONLY while the last attempt is fresh (<60s) -- otherwise the
-/// slot falls back to AUTO. `RL{n}` = n successful rickrolls (the
-/// persistent counter, capped at 99 to fit the 4-char slot at x=225);
-/// `ERR` = last inject failed; `NONE` = scan found no targets; `SND` =
-/// inject in progress. `None` when the state file is absent/unparseable
-/// (also covers the Windows dev box) or the attempt is stale. One small
-/// file read per ~1s display tick, same cost class as the readers above.
-fn blueducky_mode_code() -> Option<String> {
-    const FRESH_SECS: u64 = 60;
-    let store = blueducky::state::StateStore::new(blueducky::default_state_path());
-    let st: blueducky::state::BlueduckyState = store.load().ok()??;
-    let last = st.last_attempt_unix?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    if now.saturating_sub(last) >= FRESH_SECS {
-        return None;
-    }
-    match st.last_action.as_deref() {
-        Some("rickroll") => Some(format!("RL{}", st.success_count.min(99))),
-        Some("failed") => Some("ERR".to_string()),
-        Some("scan-empty") => Some("NONE".to_string()),
-        Some(_) => Some("SND".to_string()),
-        None => None,
     }
 }
 
@@ -1972,7 +1801,7 @@ async fn main() -> anyhow::Result<()> {
                     // never does at ui.fps=0). The status line changes only when
                     // the agent sets a new phrase on a real event (mood shift,
                     // deauth/assoc, capture) -- calm and event-driven.
-                    let uptime = format_uptime(agent.start.elapsed().as_secs());
+                    let uptime = display_runner::format_uptime(agent.start.elapsed().as_secs());
                     let stats = agent.personality.stats();
                     let phrase = agent.current_phrase().to_string();
                     let aps_count = agent.aps_count();
@@ -2002,14 +1831,14 @@ async fn main() -> anyhow::Result<()> {
                     // gaze variant) when peers are nearby or we just caught
                     // something, mirroring real pwnagotchi's
                     // `in_good_mood` gate in its `wait()` loop.
-                    let good_mood = !peers.is_empty()
-                        || agent.epoch_tracker.current.handshakes_this_epoch > 0;
-                    let face = animated_face(
-                        agent.current_mood(),
-                        latest_face,
-                        display_tick,
-                        good_mood,
-                    );
+let good_mood = !peers.is_empty()
+                         || agent.epoch_tracker.current.handshakes_this_epoch > 0;
+                     let face = display_runner::animated_face(
+                         agent.current_mood(),
+                         latest_face,
+                         display_tick,
+                         good_mood,
+                     );
                     // Image-face mode (custom-faces mod, e.g. pwnachu): the
                     // per-mood PNG to draw instead of the text face, keyed off
                     // the same animated (gaze-alternating) mood so the PNG eyes
@@ -2236,13 +2065,6 @@ async fn main() -> anyhow::Result<()> {
 
     info!("PWNGHOST-RS stopped");
     Ok(())
-}
-
-fn format_uptime(secs: u64) -> String {
-    let hours = secs / 3600;
-    let mins = (secs % 3600) / 60;
-    let s = secs % 60;
-    format!("{:02}:{:02}:{:02}", hours, mins, s)
 }
 
 #[cfg(test)]
