@@ -57,7 +57,7 @@ pub enum BlueduckyCli {
 /// Run a blueducky subcommand. Returns a process exit code.
 pub async fn run_cli(cmd: &BlueduckyCli, config_path: &std::path::Path) -> Result<i32> {
     let config = config::load_config(config_path).await?;
-    let store = state::StateStore::new(&default_state_path());
+    let store = state::StateStore::new(default_state_path());
     let opts = PluginOpts::from_config(&config);
 
     match cmd {
@@ -118,14 +118,12 @@ pub async fn run_cli(cmd: &BlueduckyCli, config_path: &std::path::Path) -> Resul
                     name: "local".into(),
                     rssi: None,
                 })
-            } else if let Some(mac) = target {
-                Some(smart::Target {
+            } else {
+                target.as_ref().map(|mac| smart::Target {
                     mac: mac.clone(),
                     name: "user-selected".into(),
                     rssi: None,
                 })
-            } else {
-                None
             };
             match inject_once(&opts, &store, forced.as_ref()).await {
                 Ok(()) => Ok(0),
@@ -200,7 +198,7 @@ async fn inject_once(
             if let Some(i) = &iface {
                 let _ = radio::wifi::set_link_state(i, false).await;
             }
-            let scan = scan_targets(&opts).await;
+            let scan = scan_targets(opts).await;
             if let Some(i) = &iface {
                 let _ = radio::wifi::set_link_state(i, true).await;
             }

@@ -337,7 +337,7 @@ impl Agent {
         plugins::AgentRef {
             current_epoch: self.total_epochs(),
             current_channel: self.current_channel(),
-            aps_count: self.aps.len() as usize,
+            aps_count: self.aps.len(),
             handshakes: self.epoch_tracker.current.handshakes_this_epoch,
             total_handshakes: self.epoch_tracker.current.total_handshakes as u32,
             mood: format!("{:?}", self.current_mood),

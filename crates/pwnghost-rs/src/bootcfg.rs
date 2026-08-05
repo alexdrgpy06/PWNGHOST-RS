@@ -269,7 +269,7 @@ mod tests {
         }
         for off in ["0", "false", "No", "off", "disabled"] {
             assert!(
-                BootCfg::parse(&format!("display={off}")).display == false,
+                !BootCfg::parse(&format!("display={off}")).display,
                 "{off}"
             );
         }

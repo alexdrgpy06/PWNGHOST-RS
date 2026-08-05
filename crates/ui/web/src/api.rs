@@ -501,7 +501,7 @@ pub async fn scan_blueducky_targets() -> Json<serde_json::Value> {
                 .lines()
                 .filter_map(|line| {
                     let mac = line.split_whitespace().find(|w| w.matches(':').count() == 5)?;
-                    let name = line.splitn(2, mac).nth(1)?.trim();
+                    let name = line.split_once(mac)?.1.trim();
                     Some(serde_json::json!({"mac": mac, "name": name}))
                 })
                 .collect();
@@ -1232,8 +1232,10 @@ mod tests {
 
     #[tokio::test]
     async fn get_stats_history_returns_what_state_holds() {
-        let mut state = AppState::default();
-        state.stats_history = vec![serde_json::json!({"epoch": 1, "handshakes_this_epoch": 2})];
+        let state = AppState {
+            stats_history: vec![serde_json::json!({"epoch": 1, "handshakes_this_epoch": 2})],
+            ..Default::default()
+        };
         let state = Arc::new(RwLock::new(state));
 
         let Json(history) = get_stats_history(State(state)).await;
@@ -1316,12 +1318,14 @@ mod tests {
             .await
             .unwrap();
 
-        let mut state = AppState::default();
-        state.wpa_sec_potfile = potfile;
         // Real default (`/etc/pwnghost/export-tmp`) requires root/SD-card
         // access this test doesn't have and shouldn't touch -- same
         // tempdir-override pattern as `cracked_dir`/`wpa_sec_potfile`.
-        state.loot_export_tmp_dir = dir.path().join("export-tmp");
+        let state = AppState {
+            wpa_sec_potfile: potfile,
+            loot_export_tmp_dir: dir.path().join("export-tmp"),
+            ..Default::default()
+        };
         let state = Arc::new(RwLock::new(state));
 
         let resp = get_loot_export_zip(State(state)).await.into_response();
@@ -1336,8 +1340,10 @@ mod tests {
     #[tokio::test]
     async fn export_zip_temp_file_is_deleted_after_the_response_is_fully_read() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::default();
-        state.loot_export_tmp_dir = dir.path().join("export-tmp");
+        let state = AppState {
+            loot_export_tmp_dir: dir.path().join("export-tmp"),
+            ..Default::default()
+        };
         let export_dir = state.loot_export_tmp_dir.clone();
         let state = Arc::new(RwLock::new(state));
 

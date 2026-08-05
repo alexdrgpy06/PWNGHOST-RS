@@ -1135,19 +1135,18 @@ mod tests {
     /// silently stop uploading entirely.
     #[test]
     fn upload_plugins_define_on_internet_available() {
-        for name in ["wpa_sec"] {
-            let (_, code) = PluginManager::BUILTINS
-                .iter()
-                .find(|(n, _)| *n == name)
-                .unwrap_or_else(|| panic!("{name} missing from BUILTINS"));
-            let plugin = LuaPlugin::new(name, code).expect("must parse");
-            let hook: Option<mlua::Function> =
-                plugin.lua.globals().get("on_internet_available").ok();
-            assert!(
-                hook.is_some(),
-                "{name} must define on_internet_available -- it is the only \
-                 moment the link is known to be up"
-            );
-        }
+        let name = "wpa_sec";
+        let (_, code) = PluginManager::BUILTINS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .unwrap_or_else(|| panic!("{name} missing from BUILTINS"));
+        let plugin = LuaPlugin::new(name, code).expect("must parse");
+        let hook: Option<mlua::Function> =
+            plugin.lua.globals().get("on_internet_available").ok();
+        assert!(
+            hook.is_some(),
+            "{name} must define on_internet_available -- it is the only \
+             moment the link is known to be up"
+        );
     }
 }

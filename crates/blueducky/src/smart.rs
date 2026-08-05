@@ -43,7 +43,7 @@ pub fn score(t: &Target, prior_success: bool) -> i32 {
 /// Sort targets by score (desc), capped at `max_targets`.
 pub fn rank(devices: &[Target], max_targets: usize) -> Vec<Target> {
     let mut v: Vec<Target> = devices.to_vec();
-    v.sort_by(|a, b| score(b, false).cmp(&score(a, false)));
+    v.sort_by_key(|b| std::cmp::Reverse(score(b, false)));
     v.truncate(max_targets.max(1));
     v
 }
