@@ -227,6 +227,7 @@
       <div class="conn"><span class="dot" id="conn-dot"></span><span id="conn-text">connecting…</span></div>
       <button class="btn" id="bd-trigger" title="Trigger blueducky inject (BLE keystroke injection)">rickroll</button>
       <button class="btn" id="reboot-btn" title="Reboot the device">reboot</button>
+      <button class="btn" id="shutdown-btn" title="Power the device off cleanly (flushes the zram log/data mounts to SD first)">shutdown</button>
     </div>
     <nav class="tabs" id="tabs">
       <button data-tab="dashboard" class="active">Dashboard</button>
@@ -934,6 +935,17 @@ $('reboot-btn').addEventListener('click', () => {
   fetch('/api/reboot', { method: 'POST' }).catch(() => {});
   $('reboot-btn').disabled = true;
   $('reboot-btn').textContent = 'rebooting…';
+});
+// Deliberately a second confirm step, unlike reboot: on a headless field unit
+// a stray shutdown means walking to the device, whereas a stray reboot costs a
+// minute. The request is fire-and-forget -- systemd tears the socket down
+// before a response can arrive, so a rejected promise here is the normal case.
+$('shutdown-btn').addEventListener('click', () => {
+  if (!confirm('Power the device OFF now? You will need physical access to turn it back on.')) return;
+  fetch('/api/shutdown', { method: 'POST' }).catch(() => {});
+  $('shutdown-btn').disabled = true;
+  $('reboot-btn').disabled = true;
+  $('shutdown-btn').textContent = 'shutting down…';
 });
 $('bd-trigger').addEventListener('click', () => {
   fetch('/api/blueducky', { method: 'POST' }).catch(() => {});

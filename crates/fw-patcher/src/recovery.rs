@@ -220,9 +220,74 @@ mod tests {
         assert!(!tracker.can_rebuild());
     }
 
+    // `rebuild_monitor_interface` is two different functions depending on
+    // `target_os`, so it needs two different tests -- one per configuration,
+    // each gated to the build where the code it describes actually exists.
+    //
+    // There used to be a single ungated `test_rebuild_stub_runs_without_error_off_device`
+    // asserting `is_ok()`. It only ever ran on a Windows dev host, where the
+    // stub below compiles and trivially returns `Ok(())`. The first time the
+    // suite ran inside a Linux container it failed: there, the REAL
+    // modprobe-driven rebuild compiles, correctly returns `Err` because
+    // there is no `wlan0mon` in a container, and the assertion blew up. The
+    // test was never green on the target -- it was green because the target
+    // was never tested. Do not merge these two back into one.
+
+    /// Non-Linux builds compile the stub at the top of this file. Its whole
+    /// contract is "no-op, unconditionally succeeds, touches no hardware" --
+    /// it exists so the workspace builds and tests on a Windows/macOS dev
+    /// host. Pin exactly that, and only where the stub is the code that
+    /// really gets compiled.
+    #[cfg(not(target_os = "linux"))]
     #[tokio::test]
-    async fn test_rebuild_stub_runs_without_error_off_device() {
+    async fn test_non_linux_stub_reports_success_without_touching_hardware() {
         let result = rebuild_monitor_interface("wlan0mon").await;
-        assert!(result.is_ok());
+        assert!(
+            result.is_ok(),
+            "the non-Linux stub must be an unconditional no-op success; \
+             if this ever fails the stub grew real behaviour it should not have"
+        );
+    }
+
+    /// Linux builds compile the real SoftRecover. Off-device (CI container,
+    /// build box, anything without the BCM SDIO chip) it cannot possibly
+    /// succeed. The contract worth pinning is that it degrades *gracefully*:
+    /// it returns `Err`, and it does not panic, unwrap, or report a false
+    /// `Ok`. The caller (`RebuildTracker` + the recovery loop) depends on
+    /// getting an error back so it can throttle and retry rather than die.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_linux_rebuild_returns_err_and_does_not_panic_when_iface_absent() {
+        // Only run where the rebuild genuinely cannot succeed. Without a
+        // parent `wlan0`, neither `monstart` nor the `iw dev wlan0 interface
+        // add` fallback can create anything, which makes this assertion
+        // meaningful AND keeps the test side-effect free. On a real device
+        // wlan0 does exist, and running a real SoftRecover there would tear
+        // down and recreate the operator's live WiFi mid-test -- so skip.
+        if is_interface_present("wlan0") {
+            eprintln!(
+                "skipping: wlan0 is present, refusing to run a real SoftRecover \
+                 against live WiFi hardware"
+            );
+            return;
+        }
+
+        let iface = "pwnghost-absent0";
+        assert!(
+            !is_interface_present(iface),
+            "test precondition: {iface} must not exist"
+        );
+
+        let result = rebuild_monitor_interface(iface).await;
+
+        assert!(
+            result.is_err(),
+            "real rebuild must report Err when {iface} cannot be brought up, \
+             never a false Ok that would make the recovery loop think it healed"
+        );
+        assert!(
+            !is_interface_present(iface),
+            "a failed rebuild must not leave a half-created {iface} behind"
+        );
     }
 }

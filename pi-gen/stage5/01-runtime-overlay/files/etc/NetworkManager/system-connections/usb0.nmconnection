@@ -1,6 +1,7 @@
 # NetworkManager connection profile for the USB-ethernet gadget (usb0),
-# created by the g_ether kernel module (dtoverlay=dwc2 + cmdline.txt
-# modules-load=dwc2,g_ether -- see stage1/00-boot-files).
+# created by the g_ether kernel module (dtoverlay=dwc2 in
+# stage1/00-boot-files/files/config.txt, plus g_ether from
+# /etc/modules-load.d/pwnghost-usb-gadget.conf in this same overlay).
 #
 # Earlier revisions of this image told NetworkManager to ignore usb0
 # entirely (a conf.d unmanaged-devices rule) and brought the interface up

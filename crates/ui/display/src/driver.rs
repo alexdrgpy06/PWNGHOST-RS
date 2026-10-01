@@ -40,7 +40,7 @@
 //! Windows dev machine, or in CI) never touches Linux-only APIs.
 
 use anyhow::Result;
-use tracing::info;
+use tracing::{info, warn};
 
 #[cfg(feature = "hardware")]
 use crate::hardware;
@@ -114,12 +114,56 @@ pub enum DisplayType {
 }
 
 impl DisplayType {
-    /// Parse a display type from its config string (falls back to WaveshareV4).
+    /// Parse a display type from its config string.
+    ///
+    /// ## Upstream spellings are accepted as aliases
+    ///
+    /// Real pwnagotchi writes this as `ui.display.type = "waveshare_4"`
+    /// (`pwnagotchi/ui/display.py` dispatches on `is_waveshare_v4()` &co.,
+    /// which accept `waveshare_4` / `ws_4` / `waveshare4`); this project's
+    /// schema calls the key `ui.display.display_type` and spells the value
+    /// `"waveshare_v4"`. Somebody copying a working upstream `config.toml`
+    /// should not silently end up on a different panel driver, so every
+    /// upstream spelling of a panel this crate can actually drive is accepted
+    /// here as an alias for the native one.
+    ///
+    /// `waveshare_2`/`waveshare_3` both map to [`DisplayType::WaveshareV3`]:
+    /// this crate drives both through `epd-waveshare`'s `epd2in13_v2` module
+    /// (see [`PanelKind::Epd2in13`]), which is the same code path upstream
+    /// uses for V2 and V3.
+    ///
+    /// The *key* half of that divergence (`type` vs `display_type`) has to be
+    /// handled by a `#[serde(alias = "type")]` on
+    /// `config::schema::DisplayUiConfig::display_type` — this function only
+    /// ever sees the value.
+    ///
+    /// Anything unrecognised still falls back to [`DisplayType::WaveshareV4`]
+    /// (the shipped panel), but it now logs a warning first: the previous
+    /// silent fallback meant a typo, or one of the ~90 upstream panels this
+    /// crate has no driver for, degraded into "wrong panel, no explanation".
     pub fn from_config_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
+            // Native spellings.
+            "waveshare_v4" => DisplayType::WaveshareV4,
             "waveshare_v3" => DisplayType::WaveshareV3,
             "ssd1306" | "ssd1306_128x64" => DisplayType::Ssd1306_128x64,
-            _ => DisplayType::WaveshareV4,
+
+            // Upstream (jayofelony/pwnagotchi) spellings.
+            "waveshare_4" | "ws_4" | "waveshare4" => DisplayType::WaveshareV4,
+            "waveshare_3" | "ws_3" | "waveshare3" | "waveshare_2" | "ws_2" | "waveshare2" => {
+                DisplayType::WaveshareV3
+            }
+            "oledhat" => DisplayType::Ssd1306_128x64,
+
+            other => {
+                warn!(
+                    "ui.display.display_type = {:?} is not a display type this build can drive \
+                     (known: waveshare_v4/waveshare_4, waveshare_v3/waveshare_3, ssd1306/oledhat); \
+                     falling back to waveshare_v4",
+                    other
+                );
+                DisplayType::WaveshareV4
+            }
         }
     }
 }
@@ -633,6 +677,44 @@ mod tests {
             DisplayType::from_config_str("ssd1306"),
             DisplayType::Ssd1306_128x64
         );
+    }
+
+    /// A `config.toml` copied from real pwnagotchi must select the same panel
+    /// this project's own spelling would, not fall through to the default.
+    #[test]
+    fn test_display_type_accepts_upstream_spellings() {
+        for s in ["waveshare_4", "ws_4", "waveshare4", "WaveShare_4"] {
+            assert_eq!(
+                DisplayType::from_config_str(s),
+                DisplayType::WaveshareV4,
+                "{s} is upstream's name for the V4 panel"
+            );
+        }
+        // V2 and V3 share one driver here, as they do upstream.
+        for s in ["waveshare_3", "ws_3", "waveshare3", "waveshare_2", "ws_2"] {
+            assert_eq!(
+                DisplayType::from_config_str(s),
+                DisplayType::WaveshareV3,
+                "{s} must not silently land on the V4 driver"
+            );
+        }
+        assert_eq!(
+            DisplayType::from_config_str("oledhat"),
+            DisplayType::Ssd1306_128x64,
+            "upstream's name for the small I2C OLED HAT"
+        );
+    }
+
+    /// Unknown values still fall back to the shipped panel (there is nothing
+    /// better to do at this layer), but the caller-visible contract is that
+    /// the fallback is *logged*, not silent -- see `from_config_str`.
+    #[test]
+    fn test_display_type_unknown_falls_back_to_shipped_panel() {
+        assert_eq!(
+            DisplayType::from_config_str("waveshare_13in3k"),
+            DisplayType::WaveshareV4
+        );
+        assert_eq!(DisplayType::from_config_str(""), DisplayType::WaveshareV4);
     }
 
     #[test]

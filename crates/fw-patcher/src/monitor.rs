@@ -523,11 +523,50 @@ mod tests {
         }
     }
 
+    // `sdio_read`/`sdio_write` (and therefore `reset_watchdog_counters`) are
+    // cfg-split the same way `recovery::rebuild_monitor_interface` is, so
+    // they get one test per configuration rather than one ungated test that
+    // silently only ever describes whichever half the dev host compiles.
+    // See the note in `recovery.rs`'s test module for the failure this
+    // convention exists to prevent.
+
+    /// Non-Linux builds compile the netlink stubs. Their documented contract
+    /// is "zeroed read, no-op write, always succeeds", so the health monitor
+    /// sees "no change" instead of erroring on a dev host. Pin that only
+    /// where the stubs are the code that actually compiles.
+    #[cfg(not(target_os = "linux"))]
     #[tokio::test]
-    async fn test_reset_watchdog_counters_does_not_panic_off_device() {
-        // On non-Linux hosts (or Linux hosts without nexmon loaded) this
-        // will error, but must never panic -- run_monitor_task relies on
-        // that to keep looping.
-        let _ = reset_watchdog_counters().await;
+    async fn test_non_linux_sdio_stubs_are_no_op_successes() {
+        let data = sdio_read(ADDR_CRASH_SUPPRESS, 4)
+            .await
+            .expect("non-Linux sdio_read stub must succeed");
+        assert_eq!(data, vec![0u8; 4], "stub read must return zeroed data");
+
+        sdio_write(ADDR_PSM_COUNTER, &[0, 0, 0, 0])
+            .await
+            .expect("non-Linux sdio_write stub must succeed");
+
+        reset_watchdog_counters()
+            .await
+            .expect("watchdog reset must succeed when built on the stub path");
+    }
+
+    /// Linux builds compile the real AF_NETLINK path. Off-device the nexmon
+    /// netlink family is not registered, so this errors -- and on a real
+    /// device with nexmon loaded it succeeds. Either outcome is acceptable;
+    /// what must hold on every Linux host is that it *returns* rather than
+    /// panicking or hanging, because `run_monitor_task` calls this on a
+    /// timer forever and a panic there kills the monitor loop.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_linux_watchdog_reset_returns_instead_of_panicking() {
+        let result = reset_watchdog_counters().await;
+        // Deliberately not asserting Ok or Err: both are legitimate
+        // depending on whether nexmon is present. Reaching this line at all
+        // is the assertion.
+        match result {
+            Ok(()) => eprintln!("nexmon netlink present: watchdog counters reset"),
+            Err(e) => eprintln!("nexmon netlink absent (expected off-device): {e}"),
+        }
     }
 }

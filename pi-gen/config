@@ -23,8 +23,28 @@ case "${PWNGHOST_BOARD}" in
 	pi-zero-2w)
 		export RUST_TARGET_TRIPLE="armv7-unknown-linux-gnueabihf"
 		;;
+	pi-zero-2w-64)
+		# Deliberately rejected rather than quietly mapped to
+		# aarch64-unknown-linux-gnu. pi-gen's own build.sh does
+		# `export ARCH=armhf` unconditionally (pi-gen/build.sh:180) AFTER
+		# it sources this file (line 160), so nothing set here can select
+		# an arm64 rootfs -- accepting this board would build a 32-bit
+		# armhf image and then install a 64-bit binary into it, producing
+		# an image that boots and then fails with "cannot execute binary
+		# file". A real 64-bit pi-gen build needs the vendored pi-gen
+		# itself patched, which is a far bigger change than reusing the
+		# rebase pipeline, where the whole aarch64 path already exists and
+		# is exercised end to end
+		# (tools/rebase-jayofelony/build.sh's BASE_VERSION=bullseye64,
+		# and Dockerfile.crosscompile's aarch64 artifacts).
+		echo "config: PWNGHOST_BOARD='pi-zero-2w-64' is not supported by the pi-gen build." >&2
+		echo "config: pi-gen/build.sh pins ARCH=armhf after sourcing this file, so this path cannot produce a 64-bit image." >&2
+		echo "config: use the rebase pipeline instead -- 'make image-rebase-64' (BOARD=pi-zero-2w BASE_VERSION=bullseye64)." >&2
+		exit 1
+		;;
 	*)
 		echo "config: unknown PWNGHOST_BOARD='${PWNGHOST_BOARD}' (expected 'pi-zero-w' or 'pi-zero-2w')" >&2
+		echo "config: for a 64-bit Pi Zero 2W image use the rebase pipeline: 'make image-rebase-64'." >&2
 		exit 1
 		;;
 esac

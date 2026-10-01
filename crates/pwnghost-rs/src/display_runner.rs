@@ -3,13 +3,11 @@
 use tracing::warn;
 
 /// Choose the mood to draw for the current frame.
-#[allow(dead_code)]
 pub fn animated_mood(mood: pwncore::Mood, _tick: u64, _good_mood: bool) -> pwncore::Mood {
     mood
 }
 
 /// Choose the face to draw on a given display tick.
-#[allow(dead_code)]
 pub fn animated_face(
     _mood: pwncore::Mood,
     base_face: &'static str,
@@ -20,7 +18,6 @@ pub fn animated_face(
 }
 
 /// Format uptime in seconds to HH:MM:SS format.
-#[allow(dead_code)]
 pub fn format_uptime(secs: u64) -> String {
     let hours = secs / 3600;
     let mins = (secs % 3600) / 60;
@@ -29,7 +26,6 @@ pub fn format_uptime(secs: u64) -> String {
 }
 
 /// First IPv4 address of an interface, for the network screen.
-#[allow(dead_code)]
 pub fn iface_addr(name: &str) -> Option<String> {
     let out = std::process::Command::new("ip")
         .args(["-4", "-o", "addr", "show", name])
@@ -46,7 +42,6 @@ pub fn iface_addr(name: &str) -> Option<String> {
 ///
 /// `Screen::Face` returns `None`: it is drawn by the main frame renderer, not
 /// here, and the two share no layout.
-#[allow(dead_code)]
 pub fn info_screen_rows(
     screen: ui::display::screens::Screen,
     agent: &agent::Agent,

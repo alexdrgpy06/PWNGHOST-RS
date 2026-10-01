@@ -10,14 +10,15 @@ serde = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
-pwncore = { path = "../pwncore" }
 fw-patcher = { path = "../fw-patcher" }
 
-# D-Bus dependencies (Linux only)
-zbus = { workspace = true, optional = true }
-zbus_xmlgen = { workspace = true, optional = true }
-dbus = { workspace = true, optional = true }
+# NOTE: this crate talks to BlueZ by shelling out to `bluetoothctl` /
+# `dbus-send` (see src/bluetooth.rs), not through a D-Bus binding. There used
+# to be a `bluetooth` feature here gating `zbus`/`zbus_xmlgen`/`dbus`, but
+# `pub mod bluetooth;` is declared unconditionally in src/lib.rs and no line of
+# code ever referenced those crates, so the feature gated nothing and only
+# pulled in three unused dependencies. Removed 2026-08-07; reintroduce it only
+# alongside an actual native D-Bus implementation.
 
 [features]
 default = []
-bluetooth = ["zbus", "zbus_xmlgen", "dbus"]

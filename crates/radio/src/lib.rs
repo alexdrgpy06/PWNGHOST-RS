@@ -442,4 +442,65 @@ mod tests {
         .unwrap();
         assert!(!mgr.is_paused_for_bt());
     }
+
+    /// Every `tokio::process::Command` in this crate must set
+    /// `kill_on_drop(true)`.
+    ///
+    /// This is a source-level test on purpose. The failure it guards against
+    /// is not something a behavioural test can reach: `kill_on_drop` only has
+    /// an observable effect when a spawned child *outlives* the future that
+    /// awaited it, which needs a real wedged `nmcli`/`dhclient`/`iw` and a
+    /// caller-side timeout firing -- exactly the field condition that produced
+    /// the orphan bug and exactly what a unit test cannot stage. What a test
+    /// *can* do is stop the flag from silently going missing again when
+    /// someone adds the next command, which is how it went missing the first
+    /// time. Every command here shells out to a tool that can block
+    /// indefinitely against half-wedged hardware (`nmcli` on a stalled 4-way
+    /// handshake, `dhclient` on a silent DHCP server, `bluetoothctl` on a
+    /// hung D-Bus peer, `iw scan` holding the netlink scan lock), and their
+    /// callers do bound the await -- so a missing flag is a real leak, not a
+    /// style nit.
+    ///
+    /// Deliberately counts `.status()`/`.output()`/`.spawn()` terminators
+    /// rather than `Command::new` occurrences, so a builder split across a
+    /// `let` binding still has to carry the flag.
+    #[test]
+    fn every_spawn_in_this_crate_is_reaped_on_drop() {
+        const SOURCES: [(&str, &str); 4] = [
+            ("bluetooth.rs", include_str!("bluetooth.rs")),
+            ("patchram.rs", include_str!("patchram.rs")),
+            ("safe.rs", include_str!("safe.rs")),
+            ("wifi.rs", include_str!("wifi.rs")),
+        ];
+
+        for (name, src) in SOURCES {
+            // Only count real call sites: a `.status()` inside a doc comment,
+            // or in some module's own test code, would be a false positive.
+            let src = src
+                .split("#[cfg(test)]")
+                .next()
+                .expect("split always yields a first element");
+            let code_only: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let spawns = code_only.matches(".status()").count()
+                + code_only.matches(".output()").count()
+                + code_only.matches(".spawn()").count();
+            let reaped = code_only.matches(".kill_on_drop(true)").count();
+
+            assert!(
+                spawns > 0,
+                "{name}: expected process spawns here; did the file move?"
+            );
+            assert_eq!(
+                spawns, reaped,
+                "{name}: {spawns} process spawn(s) but only {reaped} kill_on_drop(true) -- \
+                 a child that outlives its (timed-out) await is detached, not reaped, and \
+                 keeps holding the interface. See the module docs on `safe`."
+            );
+        }
+    }
 }

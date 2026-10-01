@@ -1,4 +1,11 @@
 //! BCM43436B0 patchram loader for Bluetooth firmware
+//!
+//! Both spawns here set `kill_on_drop(true)`; see the module docs on
+//! [`crate::safe`] for the rationale. `brcm_patchram_plus` is the sharper
+//! case in this file: it holds `/dev/ttyAMA0` open while pushing firmware, so
+//! an orphaned one keeps the UART busy and every subsequent load attempt
+//! fails against a device that is still owned by a process nobody is waiting
+//! on any more.
 
 use anyhow::Result;
 use fw_patcher::detect::{normalize_chip_id, CANONICAL_43436B0};
@@ -43,6 +50,7 @@ pub async fn load_patchram(chip: &str) -> Result<()> {
             "3000000",
             "/dev/ttyAMA0", // UART device for Pi Zero 2W
         ])
+        .kill_on_drop(true)
         .status()
         .await
         .map_err(|e| anyhow::anyhow!("Failed to execute patchram: {}", e))?;
@@ -71,6 +79,7 @@ async fn find_patchram_binary() -> Result<String> {
     // Try which
     let output = AsyncCommand::new("which")
         .arg("brcm_patchram_plus")
+        .kill_on_drop(true)
         .output()
         .await?;
 

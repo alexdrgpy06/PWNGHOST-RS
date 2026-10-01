@@ -571,62 +571,14 @@ impl Mood {
     }
 }
 
-/// Personality configuration (matches pwnagotchi personality.toml)
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PersonalityConfig {
-    // Mood thresholds
-    pub bored_num_epochs: u64,
-    pub sad_num_epochs: u64,
-    pub angry_num_epochs: u64,
-    pub lonely_num_epochs: u64,
-
-    // Activity factors
-    pub bond_encounters_factor: f32,
-    pub max_interactions: u32,
-    pub throttle: u32,
-
-    // Rewards
-    pub reward_handshake: i32,
-    pub reward_new_ap: i32,
-    pub reward_association: i32,
-    pub penalty_missed: i32,
-    pub penalty_reboot: i32,
-
-    // Behavior
-    pub min_recon_time: u64,
-    pub max_recon_time: u64,
-    pub hop_recon_time: u64,
-
-    // Attack settings
-    pub deauth: bool,
-    pub associate: bool,
-    pub min_rssi: i16,
-}
-
-impl Default for PersonalityConfig {
-    fn default() -> Self {
-        Self {
-            bored_num_epochs: 50,
-            sad_num_epochs: 100,
-            angry_num_epochs: 200,
-            lonely_num_epochs: 150,
-            bond_encounters_factor: 1.0,
-            max_interactions: 10,
-            throttle: 30,
-            reward_handshake: 100,
-            reward_new_ap: 10,
-            reward_association: 5,
-            penalty_missed: -10,
-            penalty_reboot: -50,
-            min_recon_time: 5,
-            max_recon_time: 30,
-            hop_recon_time: 10,
-            deauth: false,
-            associate: false,
-            min_rssi: -80,
-        }
-    }
-}
+// NOTE: a third `PersonalityConfig` used to live here. It had zero references
+// anywhere in the workspace and carried the *pre-parity* defaults (`deauth =
+// false`, `min_rssi = -80`, `bond_encounters_factor = 1.0`, `max_interactions =
+// 10`) — exactly the values a past bug fix corrected in
+// `config::PersonalityConfig`. Removed 2026-08-07 so nobody reaches for "the
+// core personality type" and gets the wrong numbers. The two live copies are
+// `config::PersonalityConfig` (the serde/TOML surface, the source of truth) and
+// `agent::personality::PersonalityConfig` (built from it via `From`).
 
 /// Statistics for the web dashboard
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

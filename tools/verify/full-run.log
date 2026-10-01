@@ -1,0 +1,83 @@
+[verify] host:  I:\PWNGHOST-RS
+[verify] image: pwnghost-rs-builder:latest
+[verify] mount: I:/PWNGHOST-RS -> /workspace (READ-ONLY)
+[verify] cargo target dir: /target (named volume 'pwnghost-verify-target')
+[verify] launching container...
+[verify] container: x86_64, rustc rustc 1.97.1 (8bab26f4f 2026-07-14)
+[verify] CARGO_BUILD_JOBS=2 (image bakes 2 to avoid OOM)
+[verify] CARGO_TARGET_DIR=/target
+[verify] note: aarch64-unknown-linux-gnu not installed in 'pwnghost-rs-builder:latest' -> SKIPPED
+
+================================================================================
+  LEG [host-check]  target=(host)  features=default
+================================================================================
+  $  cargo check --workspace
+
+  RESULT: PASS
+
+================================================================================
+  LEG [cargo-test]  target=(host)  features=default
+================================================================================
+  $  cargo test --workspace
+
+  RESULT: FAIL (exit 101)
+
+  ---------------------- compiler errors (first 40) ----------------------
+476:error: test failed, to rerun pass `-p fw-patcher --lib`
+  ---------------------- last 25 log lines ------------------------------
+test keepalive::tests::test_keepalive_c_source_is_the_real_daemon ... ok
+test monitor::tests::test_firmware_monitor_new ... ok
+test monitor::tests::test_read_payload ... ok
+test monitor::tests::test_watchdog_counter_addresses_distinct ... ok
+test monitor::tests::test_write_payload ... ok
+test recovery::tests::test_rebuild_tracker_rate_limits ... ok
+test tests::test_fw_patcher_structure ... ok
+test monitor::tests::test_reset_watchdog_counters_does_not_panic_off_device ... ok
+test recovery::tests::test_rebuild_stub_runs_without_error_off_device ... FAILED
+
+failures:
+
+---- recovery::tests::test_rebuild_stub_runs_without_error_off_device stdout ----
+
+thread 'recovery::tests::test_rebuild_stub_runs_without_error_off_device' (6962) panicked at crates/fw-patcher/src/recovery.rs:226:9:
+assertion failed: result.is_ok()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    recovery::tests::test_rebuild_stub_runs_without_error_off_device
+
+test result: FAILED. 15 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.52s
+
+error: test failed, to rerun pass `-p fw-patcher --lib`
+  ------------------------------------------------------------------------
+  Full log was NOT saved. Re-run and capture stdout to a file to inspect it.
+
+================================================================================
+  LEG [armv6]  target=arm-unknown-linux-gnueabihf  features=pwnghost-rs/hardware, pwnghost-rs/linux-gpio
+================================================================================
+  $  cargo build --release --workspace --target arm-unknown-linux-gnueabihf --features pwnghost-rs/hardware --features pwnghost-rs/linux-gpio
+
+  RESULT: PASS
+
+================================================================================
+  LEG [armv7]  target=armv7-unknown-linux-gnueabihf  features=pwnghost-rs/hardware, pwnghost-rs/linux-gpio
+================================================================================
+  $  cargo build --release --workspace --target armv7-unknown-linux-gnueabihf --features pwnghost-rs/hardware --features pwnghost-rs/linux-gpio
+
+  RESULT: PASS
+
+================================================================================
+  PWNGHOST-RS BUILD VERIFICATION SUMMARY  (image: pwnghost-rs-builder:latest)
+================================================================================
+  LEG          TARGET                       FEATURES                             RESULT
+  ------------------------------------------------------------------------------
+  host-check   (host)                       default                              PASS
+  cargo-test   (host)                       default                              FAIL
+  armv6        arm-unknown-linux-gnueabihf  pwnghost-rs/hardware, pwnghost-rs/linux-gpio PASS
+  armv7        armv7-unknown-linux-gnueabihf pwnghost-rs/hardware, pwnghost-rs/linux-gpio PASS
+  aarch64      aarch64-unknown-linux-gnu    pwnghost-rs/hardware, pwnghost-rs/linux-gpio SKIPPED
+  ------------------------------------------------------------------------------
+  RESULT: 1 OF 5 LEGS FAILED  (skipped: 1)  -- DO NOT FLASH THIS TREE
+================================================================================
+[verify] container exit code: 1

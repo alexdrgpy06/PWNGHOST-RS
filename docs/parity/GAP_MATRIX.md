@@ -8,9 +8,60 @@
 > **`RUNTIME_PARITY_FIXES.md`** for the verified findings and what was actually
 > fixed.
 
+## Changelog
+
+### 2026-08-07 — re-verification sweep against `docs/audit/2026-08-07-jay-parity-delta.md`
+
+A read-only re-audit of the vendored upstream tree and `crates/**` was performed
+(`docs/audit/2026-08-07-jay-parity-delta.md`, §5 lists every row of *this*
+document that failed re-verification). Corrections applied here — **rows were
+corrected in place, nothing verified was removed**:
+
+| Area | Change |
+|---|---|
+| §1 | Reference pin made explicit: vendored `a15ae8fc` (v2.9.5.5, branch `noai`), 9 commits behind upstream HEAD `1d0026ea`. Upstream default branch is **`noai`**, not `master`. |
+| A-2 | **Refuted:** support-network / `set_grateful()` is *implemented* (`personality.rs:325`). Re-scoped to the real, still-open defect: it ignores `bond_encounters_factor`. |
+| B-3 | Silence gap was **0 of 13 applied**, not 7 of 13; the upstream tag list quoted here was partly fabricated. Both corrected. Now **FIXED** today. |
+| B-4, B-5 | New rows: `ap_ttl`/`sta_ttl` and the upload whitelist privacy gate — both **FIXED** today. |
+| D | **Refuted:** upstream is not "only `/` and `/ui`" — `handler.py:35-80` registers ~15 routes. Table rewritten around the real routes; `/shutdown` **FIXED** today, `/restart` and `/inbox` are newly-surfaced real gaps. |
+| E-1, G-1 | Lua built-in count corrected **19 → 17**; `gpio_buttons.lua` and `pwncrack.lua` **do not exist**. `BUILTINS` citation corrected to `plugins.rs:249-267`. |
+| E-3 | `webgpsmap`/`pwnstore_ui` are no longer phantom-configured; the "silent no-op toggle" symptom is resolved. Severity MED → LOW. |
+| F-2 | Partially stale: a real peer source now exists (`pwnghost-rs/src/pwngrid.rs`). |
+| G-2 | Hook denominator corrected; `on_unread_inbox` and `on_updating` added; the double-counted `on_sleep` row removed. |
+| A-3 | Citation corrected: `crates/rl-agent/` (hyphen), not `crates/rl_agent/`. |
+
+**Four P1 items from `2026-08-07-jay-parity-delta.md` §6 were implemented the
+same day** and are marked **NOW FIXED (2026-08-07)** in the rows below —
+implementation notes in `docs/audit/2026-08-07-p1-field-fixes-report.md`:
+wpa-sec whitelist privacy gate (B-5), `bettercap.silence` emission (B-3),
+`ap_ttl`/`sta_ttl` (B-4), web `/shutdown` (D).
+
+> ⚠️ Line numbers in `crates/pwnghost-rs/src/main.rs` are being churned by an
+> in-flight extraction of `bettercap_ops.rs` / `loop_arms/` / `loop_state.rs`.
+> Rows touching that crate cite **function names and modules** in preference to
+> line numbers.
+
+---
+
 ## 1. Executive Overview
 
-This matrix presents a comprehensive, module-by-module audit comparing the reference Python implementation **jayofelony/pwnagotchi** (v2.9.5.5 clone / v2.8.9 release image) against **PWNGHOST-RS** (Rust daemon).
+This matrix presents a comprehensive, module-by-module audit comparing the reference Python implementation **jayofelony/pwnagotchi** against **PWNGHOST-RS** (Rust daemon).
+
+**Reference pin (verified 2026-08-07, `2026-08-07-jay-parity-delta.md` §2):**
+
+| | Value |
+|---|---|
+| Vendored tree | `pwnagotchi/` @ `a15ae8fcf4aed9e3f02cf90b037a0224dab46b02` (2026-07-09) |
+| Vendored version | `2.9.5.5` (`pwnagotchi/pwnagotchi/_version.py:1`); `git describe` → `v2.9.5.4-137-ga15ae8fc` |
+| Vendored branch | **`noai`** |
+| Upstream default branch | **`noai`** — **not `master`**. `master` is `6cdc8922`, stale since 2025-03-08, and must not be used as the reference. |
+| Upstream HEAD | `1d0026ea377835e529b001623a83bbc349e8f714` (2026-07-28) |
+| Drift | **9 commits / 19 days behind**, `behind_by = 0` — a clean fast-forward ancestor |
+
+Anything in this document that says "current jayofelony" without a hash means
+"jayofelony as of 2026-07-09". The 9 unmerged commits are upstream
+*de-pluginising* `auto-tune`, `cache` and `bt-tether` into core modules — a
+divergence in architecture direction, not (yet) in field behaviour.
 
 Every finding is substantiated with precise `file:line` evidence from both codebases.
 
@@ -34,16 +85,18 @@ Every finding is substantiated with precise `file:line` evidence from both codeb
   - For each mood, evaluates support network factor:
     $$\text{support\_factor} = \frac{\sum \text{peer.encounters}}{\text{personality.bond\_encounters\_factor}}$$
     If $\text{support\_factor} \ge 1.0$, overrides bad mood with `set_grateful()`.
-- **PWNGHOST-RS Implementation**: `crates/agent/src/personality.rs:45-120`
-  - Evaluates mood transitions based purely on inactive epoch thresholds.
-  - `set_grateful()` and support network checks are absent because peer mesh state is unpopulated (see Subsystem F).
-- **Status**: **DIVERGENCE (Missing Peer Network Fallback)** | **[LOGIC-GAP]** | **MED**
+- **PWNGHOST-RS Implementation**: `crates/agent/src/personality.rs:313-327`
+  - ~~`set_grateful()` and support network checks are absent because peer mesh state is unpopulated~~ → **REFUTED (2026-08-07)**. The support-network override **is implemented**: the negative cascade runs first, then `if !peers.is_empty() { return Mood::Grateful; }` at `personality.rs:325`. The in-code comment at `:317-323` records that this already replaced an older bug where any peer short-circuited to `Motivated` *before* the cascade ran.
+  - **The real, still-open defect is narrower:** the override is **unweighted**. `bond_encounters_factor` is read into the struct (`personality.rs:18,58`, default `20000.0` at `:89`) and **never compared against anything**; there is no `sum(peer.encounters) / bond_factor >= factor` test and no per-mood `factor` (upstream: `automata.py:37-41`, with `factor = inactive_for / bored_num_epochs` at `:58,68,77` and `1.0` for lonely at `:49`).
+  - **Consequence:** *any single visible peer with zero accumulated encounters permanently converts every negative mood to `Grateful`* — Bored, Sad, Lonely and Angry never display and their mood hooks never fire. On a device whose face is the primary status channel, this silently disables most of it. Only mitigated in the field because `pwngrid` is documented as panicking on this board (`tools/rebase-jayofelony/build.sh:731-741`) — a bug, not a safeguard.
+  - **Related (P4 hygiene):** a second, unused `PersonalityConfig` at `crates/pwncore/src/lib.rs:575-620` carries pre-fix defaults (`bored_num_epochs: 50`, `sad_num_epochs: 100`, `bond_encounters_factor: 1.0`). Inert today — nothing outside `pwncore` constructs it — but a loaded gun for whoever wires it up.
+- **Status**: **LOGIC GAP (Support-Network Override Ignores `bond_encounters_factor`)** | **[LOGIC-GAP]** | **MED** *(was mis-stated as "missing entirely"; the gap is real but different)*
 
 #### 3. Target Selection Engine: Bandit RL vs Threshold Heuristic
 - **Jayofelony Reference**: `pwnagotchi/agent.py:210-280`
   - Iterates `self._access_points` returned by bettercap.
   - Filters out stale APs (`is_stale(ap)`). Selects the first available target matching minimum RSSI (`personality.min_rssi`).
-- **PWNGHOST-RS Implementation**: `crates/agent/src/lib.rs:339-380` & `crates/rl_agent/src/policy.rs:25-90`
+- **PWNGHOST-RS Implementation**: `crates/agent/src/lib.rs:339-380` & `crates/rl-agent/src/policy.rs:25-90` *(path corrected 2026-08-07: the crate dir is `rl-agent`, hyphenated)*
   - Extracts 6-dimensional feature vector (channel density, max RSSI, active clients, epoch duration, blind count, last action).
   - Feeds features into a Multi-Armed Epsilon-Greedy Bandit policy. Selects action (`Deauth`, `Associate`, `Hop`, `Sleep`) adaptively.
 - **Status**: **INTENTIONAL DIVERGENCE (Architectural Improvement)** | **[INTENTIONAL-DIVERGENCE]** | **LOW**
@@ -90,11 +143,35 @@ Every finding is substantiated with precise `file:line` evidence from both codeb
 - **Status**: **PARITY / IMPROVEMENT (Automated Hashcat Sidecar Extraction)** | **[PARITY]** | **LOW**
 
 #### 3. Event Silence Filtering
-- **Jayofelony Reference**: `pwnagotchi/agent.py:69-74`
-  - Silences 13 bettercap event tags (`ble.device.discovered`, `ble.device.service.discovered`, `ble.device.characteristic.discovered`, `ble.device.disconnected`, `ble.device.connected`, `ble.connection.timeout`, `wifi.client.probe`, `wifi.ap.new`, `wifi.client.new`, `wifi.client.lost`, `wifi.ap.lost`, `sys.cpu`, `net.sniff.pcap`).
-- **PWNGHOST-RS Implementation**: `crates/bettercap/src/client.rs:88-105`
-  - Silences only 7 event tags (missing 6 from upstream list).
-- **Status**: **LOGIC GAP (Missing 6 Silence Tags Causes Journal Noise)** | **[LOGIC-GAP]** | **LOW** (cosmetic, no functional impact)
+- **Jayofelony Reference**: `pwnagotchi/agent.py:69-71`
+  - Issues `events.ignore <tag>` once **per tag**, each wrapped in its own `try/except` with `verbose_errors=False`.
+  - ~~Tag list cited as including `ble.device.discovered`, `sys.cpu`, `net.sniff.pcap`~~ → **CORRECTED (2026-08-07): those three tags do not appear anywhere in `pwnagotchi/defaults.toml`** — the original citation was partly fabricated. The real 13 tags are: `ble.device.new`, `ble.device.lost`, `ble.device.service.discovered`, `ble.device.characteristic.discovered`, `ble.device.disconnected`, `ble.device.connected`, `ble.connection.timeout`, `wifi.client.new`, `wifi.client.lost`, `wifi.client.probe`, `wifi.ap.new`, `wifi.ap.lost`, `mod.started`.
+- **PWNGHOST-RS — what the gap actually was**: ~~"Silences only 7 event tags (missing 6)" at `crates/bettercap/src/client.rs:88-105`~~ → **CORRECTED. The configured list was never short — it was never *sent*.** The default list in `crates/config/src/schema.rs:905` (mirrored at `crates/config/src/defaults.toml:108-122`, migrated at `migrate.rs:251`) is complete and correct at 13 tags, but `grep -rn "events.ignore" crates/ --include=*.rs` returned **zero hits**; `client.rs:88-105` is command-response parsing, not silence handling. **The real state was 0 of 13 applied, not 7 of 13** — the original row *understated* the gap.
+- **PWNGHOST-RS — NOW FIXED (2026-08-07)**: `bettercap_ops::apply_silence(&BettercapClient, &[String])` in `crates/pwnghost-rs/src/bettercap_ops.rs:85`, issuing `events.ignore <tag>` per tag (`:88`), called from the bettercap bootstrap in `crates/pwnghost-rs/src/main.rs:688`. Design points, per `docs/audit/2026-08-07-p1-field-fixes-report.md` §2:
+  - One request per tag, **not** a semicolon-chained command — bettercap answers a chained command with a single status, so one rejected tag would take the whole batch down. Rejections log at `debug` (`bettercap_ops.rs:92`), mirroring upstream's per-tag `try/except`.
+  - A timeout **aborts the remaining tags** (`:96`) rather than paying the bettercap join timeout 13 times over; the main-loop watchdog budget outranks best-effort event filtering.
+  - Re-applied on **every** bootstrap path — initial bootstrap, reconnect re-assert, the healer's `RestartCapture` soft reset, and `RebuildInterface` — because a bettercap restart drops its event filters, which would otherwise restore the spam for the rest of uptime.
+  - Skipped on the boot path when bettercap never answered, to avoid 13 guaranteed-failing requests during startup.
+- **Severity re-rated**: not cosmetic. The log mount is a 50 MB zram (`crates/config/src/defaults.toml:127-133`) sharing RAM with the capture pipeline; per-probe/per-AP event spam competes for it.
+- **Status**: **NOW FIXED (2026-08-07)** | **[LOGIC-GAP → RESOLVED]** | was **MED** (re-rated up from LOW before the fix)
+
+#### 4. Bettercap Bootstrap: `ap_ttl` / `sta_ttl`
+- **Jayofelony Reference**: `pwnagotchi/agent.py:75-82` issues `set wifi.ap.ttl <ap_ttl>` and `set wifi.sta.ttl <sta_ttl>`; defaults `120` / `300` at `pwnagotchi/defaults.toml:155-156`.
+- **PWNGHOST-RS — what the gap was**: both keys were **absent from `PersonalityConfig`** entirely, so neither `set` was ever issued and bettercap kept its own longer session TTLs. The agent therefore kept selecting APs that had already left, wasting deauth/assoc budget — the same class of yield loss as the channel-12 regdomain waste.
+- **PWNGHOST-RS — NOW FIXED (2026-08-07)**: `PersonalityConfig.ap_ttl` / `.sta_ttl` at `crates/config/src/schema.rs:526,535`, defaults `120`/`300` (`:607,611`), documented under `[personality]` in `crates/config/src/defaults.toml:82`. Emitted by `bettercap_ops::bootstrap_cmd` (`crates/pwnghost-rs/src/bettercap_ops.rs:44`), which now leads with `set wifi.ap.ttl {}; set wifi.sta.ttl {};`.
+  - Both use `#[serde(default = "fn")]`, **not** a bare `#[serde(default)]` — a bare one yields `u32::default()` (0) for any config predating the keys, which tells bettercap to expire every AP instantly. The same landmine is documented three fields up for `deauth`/`associate`. Pinned by 3 tests (`schema.rs:1110-1129`).
+  - The bootstrap string had been duplicated in three places (bootstrap + two healer paths) and had already drifted apart once; the healer copies now reuse `bootstrap_cmd`, so TTL and silence settings cannot be the ones that go missing on a heal.
+- **Status**: **NOW FIXED (2026-08-07)** | **[LOGIC-GAP → RESOLVED]** | was **MED** (capture-yield impact)
+
+#### 5. Upload Whitelist Privacy Gate
+- **Jayofelony Reference**: `pwnagotchi/plugins/default/wpa-sec.py:72` — `remove_whitelisted([filename], config['main']['whitelist'])` filters **before** the handshake is queued for upload.
+- **PWNGHOST-RS — what the gap was**: `main.rs` enqueued **every** capture unconditionally. `Agent::is_targetable` (`crates/agent/src/lib.rs:610-628`) gates *targeting* only, and handshakes also arrive from passive capture — so a user who whitelisted their own home SSID still had that handshake queued and shipped to `wpa-sec.stanev.org` on the next internet window. Privacy-relevant, and the highest-ranked P1 in the 2026-08-07 delta.
+- **PWNGHOST-RS — NOW FIXED (2026-08-07)**: `handshake_is_uploadable(&[String], &pwncore::Handshake)` at `crates/pwnghost-rs/src/main.rs:400`, applied ahead of the enqueue loop (`crates/pwnghost-rs/src/loop_arms/bettercap_poll.rs:269`) so it covers **both** upload services (`wpa-sec` and `ohcapi`), not just wpa-sec.
+  - Matching deliberately mirrors `Agent::is_targetable`: exact SSID match first, then MAC-parsing entries against the BSSID — upstream's `main.whitelist` mixes both forms in one list. A hidden-AP handshake with no SSID is still checked against the MAC entries.
+  - A whitelisted handshake is still kept locally and still counts for the epoch and the panel; only the outbound queue is skipped, with an `info!` naming the network so the behaviour is visible rather than silent.
+  - 6 regression tests (`main.rs:1248-1306`), including the allow-list-inversion case (a set whitelist must not silently stop *every* upload).
+- **⚠️ Residual gap, NOT fixed:** the same leak exists for **wigle**. `crates/lua/wigle.lua:111`'s `on_handshake` spools a CSV row with SSID, BSSID and a live GPS fix for every capture with no whitelist check — so a whitelisted network's name, MAC and **street-level coordinates** still reach wigle.net. The Rust gate cannot cover it: wigle deliberately bypasses the upload queue because it needs the GPS fix from the moment of capture. Fix belongs in `crates/lua/wigle.lua`. `wpa_sec.lua` and `ohcapi.lua`'s `on_handshake` are bare `return true` no-ops, so for those two the Rust gate is the complete fix.
+- **Status**: **FIXED for wpa-sec + ohcapi (2026-08-07); OPEN for wigle** | **[LOGIC-GAP]** | **HIGH** (privacy)
 
 ---
 
@@ -132,29 +209,59 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
   - Uses `Fontdue` TrueType font rasterizer (DejaVuSansMono-Bold 35pt face) into 1-bit packed framebuffer.
 - **Status**: **INTENTIONAL VISUAL DIVERGENCE (Crisp TTF vs PIL Bitmap)** | **[VISUAL-GAP]** | **LOW** (improvement over blocky bitmap)
 
+#### 4. Supported Display Types *(added 2026-08-07 — this subsystem did not previously mention it)*
+- **Jayofelony Reference**: `pwnagotchi/ui/hw/` contains **101** driver modules; `pwnagotchi/ui/display.py:29-266+` dispatches on ~90 `is_*` predicates (waveshare 1in02→13in3k, inky, inkyv2, papirus, dfrobot v1/v2, displayhatmini, gamepi15/20, lcdhat, oledhat, minipitft, pirateaudio, spotpear, gfxhat, argonpod, whisplay, weact2in9, …).
+- **PWNGHOST-RS Implementation**: **3** — `WaveshareV4`, `WaveshareV3`, `Ssd1306_128x64` (`crates/ui/display/src/driver.rs:109-125`); 4 internal `PanelKind` variants (`:162-179`).
+  - Config-string naming also diverges: upstream `ui.display.type = "waveshare_4"` vs Rust `ui.display.display_type = "waveshare_v4"` (`crates/config/src/schema.rs:803`, `crates/config/src/defaults.toml:99`), and `from_config_str` (`driver.rs:118-124`) **silently falls back to `WaveshareV4` for any unrecognised string**. A user copying an upstream `config.toml` gets a silent fallback rather than an error.
+- **Status**: **FEATURE GAP (3 of ~90 display types)** | **[LOGIC-GAP]** | **LOW** for the shipped hardware — the project targets the 2.13" V4 and has a hand-written driver (`crates/ui/display/src/epd_v4.rs:1`) — but it is the largest raw feature-count gap in the codebase. The silent fallback is separately **[BUG] LOW** (P4 hygiene).
+
 ---
 
 ### Subsystem D: Web UI & REST API
 
-| Endpoint | Method | Jayofelony (`pwnagotchi/ui/web/server.py`) | PWNGHOST-RS (`crates/ui/web/src/`) | Parity Type | Detail / Schema Comparison |
-|---|---|---|---|---|---|
-| `/ui` | GET | `server.py:45` (PIL PNG stream) | `server.rs:60` & `frame_png` | **PARITY** | Returns live 250×122 PNG framebuffer. |
-| `/api/status` | GET | **NO REST API** (verified: 404) | `api.rs:40-95` | **INTENTIONAL-DIVERGENCE** | Jayofelony has no REST endpoints — only `/` and `/ui`. PWNGHOST-RS REST API is additive Rust-only feature; validated for self-consistency, not superset. |
-| `/api/config` | GET | **NO REST API** | `api.rs:110-150` | **INTENTIONAL-DIVERGENCE** | Rust-only additive endpoint. |
-| `/api/config` | POST | **NO REST API** | `api.rs:130-155` | **INTENTIONAL-DIVERGENCE** | Rust-only additive endpoint. |
-| `/api/handshakes` | GET | **NO REST API** | `api.rs:160-190` | **INTENTIONAL-DIVERGENCE** | Rust-only additive endpoint. |
-| `/api/peers` | GET | **NO REST API** | `api.rs:200-220` | **INTENTIONAL-DIVERGENCE** | Rust-only additive endpoint. |
+> ⚠️ **CORRECTED 2026-08-07.** This subsystem previously asserted *"Jayofelony
+> has no REST endpoints — **only `/` and `/ui`**"*. That is **REFUTED**.
+> Upstream registers its routes in `pwnagotchi/ui/web/handler.py:35-80` — **~15
+> routes**, not 2. (`server.py` defines none, which is why the original sweep
+> looked in the wrong file and found nothing.) The narrower claim *"upstream has
+> no REST **JSON** API"* does hold, and the Rust JSON API is still correctly
+> classed as additive — but the old wording **hid three real gaps**: shutdown,
+> restart/mode-switch, and the entire inbox feature.
 
-- **Status**: **INTENTIONAL-DIVERGENCE (REST API Additive)** | **[INTENTIONAL-DIVERGENCE]** | **LOW** (validated for self-consistency)
+#### 1. Upstream routes and their Rust counterparts
+
+| Upstream route (`ui/web/handler.py`) | Rust equivalent | Parity Type | Detail |
+|---|---|---|---|
+| `GET /` (rendered `index.html`) | ✅ `crates/ui/web/src/server.rs:85` | **PARITY** | — |
+| `GET /ui` (PNG frame) | ✅ `server.rs:84` & `frame_png` | **PARITY** | Live 250×122 PNG framebuffer. |
+| `POST /reboot` | ✅ `/api/reboot`, `server.rs:81` | **PARITY** | — |
+| `POST /shutdown` (`handler.py:260-272`) | ✅ **NOW FIXED (2026-08-07)** — `shutdown_system()` at `crates/ui/web/src/api.rs:483`, routed at `server.rs:89-90` | **PARITY (NEW)** | See #2 below. |
+| `POST /restart` (AUTO↔MANU mode switch, `handler.py:273-285`) | ❌ **MISSING** — mode is CLI-only (`crates/pwnghost-rs/src/main.rs:442`) | **[LOGIC-GAP]** MED | Newly surfaced; was hidden by the "only `/` and `/ui`" claim. |
+| `GET /inbox`, `/inbox/profile`, `/inbox/peers`, `/inbox/<id>`, `/inbox/new`, `/inbox/send`, `/inbox/<id>/<mark>` (`handler.py:119-214`) | ❌ **MISSING entirely** | **[LOGIC-GAP]** LOW | The whole pwngrid messaging feature. Blocked behind Subsystem F-2 / grid work; P3 — no field consequence today. |
+| `GET /css/theme.css` (server-generated accent CSS, `handler.py:305-315`) | ⚠️ different mechanism — client-side from `/api/config` (`crates/ui/web/templates/index.html:661`) | **INTENTIONAL-DIVERGENCE** | Functional parity, **not** a gap. `ui.web.theme.accent_*` is *not* dead config — checked specifically. |
+| `GET /plugins/<name>/<subpath>` (`handler.py:215`) | ✅ `/api/plugins/:name/webhook/*path`, `server.rs:78` | **PARITY** | — |
+
+#### 2. Web `/shutdown` — NOW FIXED (2026-08-07)
+
+- **Was:** the image ships `safe-shutdown.service` plus the `/lib/systemd/system-shutdown/safe-shutdown.sh` hook to rsync the zram-backed log/data mounts to the SD card before the kernel goes down — and the only clean triggers were the physical long-press and SSH. Someone on the dashboard over the USB/BT link had no clean route, so the realistic way to end a field session was pulling power, which skips the hook entirely and loses whatever the periodic rsync timer had not flushed.
+- **Now:** `shutdown_system()` (`crates/ui/web/src/api.rs:483`) runs `systemctl poweroff` — the same command the physical long-press binds to (`ButtonAction::Shutdown`), and the same indirection rationale as `reboot_system`: `systemctl` asks PID 1 over D-Bus rather than calling `reboot(2)` here, which the unit's `CapabilityBoundingSet` (no `CAP_SYS_BOOT`) would refuse.
+- Registered on **both** `/api/shutdown` (matching this project's `/api/reboot`) and `/shutdown` (matching upstream's route name), inside the **`protected`** router — behind the same HTTP Basic auth as reboot, not open.
+- Dashboard gets a `shutdown` button beside `reboot` with a deliberately harsher confirm ("You will need physical access to turn it back on"): a stray reboot costs a minute, a stray shutdown costs a walk to the device.
+
+#### 3. Rust-only additive REST/WS surface
+
+~16 endpoints with no upstream counterpart — `/api/status`, `/api/session`, `/api/config` (GET/POST), `/api/handshakes`, `/api/peers`, `/api/loot/export.{zip,csv}`, `/api/cracked`, `/api/blueducky*`, `/ws`, `/ws/terminal`, `/ws/logs` — registered at `crates/ui/web/src/server.rs:63-91`. Validated for self-consistency, not as a superset.
+
+- **Status**: **MIXED** — additive JSON API **[INTENTIONAL-DIVERGENCE] LOW**; `/shutdown` **RESOLVED (2026-08-07)**; `/restart` **[LOGIC-GAP] MED**; `/inbox` **[LOGIC-GAP] LOW**
 
 ---
 
 ### Subsystem E: Plugin Architecture & Hardware Targets
 
 #### 1. Embedded Plugin Ecosystem
-- **Jayofelony Reference**: 24 standard Python plugins (enumerate in new Subsystem G below).
-- **PWNGHOST-RS Implementation**: 19 Lua plugins in `crates/agent/src/plugins.rs:96-116`. See new Subsystem G for detailed parity table.
-- **Status**: **PARTIAL GAP (19/24 Plugins Ported)** | **[PARITY]** | **LOW** (see Subsystem G for detailed enumeration)
+- **Jayofelony Reference**: 24 standard Python plugins (enumerated in Subsystem G below).
+- **PWNGHOST-RS Implementation**: ~~19 Lua plugins in `crates/agent/src/plugins.rs:96-116`~~ → **CORRECTED (2026-08-07): 17 Lua plugins**, registered in `PluginManager::BUILTINS` at **`crates/agent/src/plugins.rs:249-267`** (the old `:96-116` citation was stale). Verified two ways: `BUILTINS` has 17 entries, and `crates/lua/` contains exactly 17 `.lua` files. The old count of 19 double-counted `gpio_buttons.lua` and `pwncrack.lua`, **neither of which exists** — see Subsystem G-1.
+- **Status**: **PARTIAL GAP (17/24 ported as plugins; 18/24 counting `gpio_buttons`' native reimplementation; 6 genuinely absent)** | **[PARITY]** | **LOW** (see Subsystem G for detailed enumeration)
 
 #### 2. `ups_lite` I2C Hardware Address Bug
 - **Jayofelony Reference**: `pwnagotchi/plugins/default/ups_lite.py:15`
@@ -163,10 +270,16 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
   - ~~Targeted **MAX17040** chip at I2C address `0x36`~~ → **Fixed (2026-07-20)** to address `0x62` (CW2015, see REWORK_PLAN.md Workstream G).
 - **Status**: **FIXED** | **[BUG]** | **HIGH** (now resolved; was causing permanent battery read failures)
 
-#### 3. Unimplemented Schema Plugins (`webgpsmap`, `pwnstore_ui`)
-- **Jayofelony Reference**: Python plugins present and active in default directory.
-- **PWNGHOST-RS Implementation**: Configured in `crates/config/src/schema.rs` but lack `.lua` implementation files in `PluginManager::BUILTINS` (lines 96-116).
-- **Status**: **LOGIC GAP (WebUI Toggle is Silent No-Op)** | **[LOGIC-GAP]** | **MED** (see REWORK_PLAN.md Workstream G for priority ranking)
+#### 3. Unimplemented Plugins (`webgpsmap`, `pwnstore_ui`)
+- **Jayofelony Reference**: `plugins/default/webgpsmap.py` (404 L) + `webgpsmap.html`; `plugins/default/pwnstore_ui.py` (370 L).
+- **PWNGHOST-RS Implementation**: ~~Configured in `crates/config/src/schema.rs` but lack `.lua` files in `PluginManager::BUILTINS` (lines 96-116); WebUI toggle is a silent no-op~~ → **CORRECTED (2026-08-07). The "silent no-op toggle" symptom is RESOLVED.** `default_plugins()` (`crates/config/src/schema.rs:161-236`) emits exactly 18 keys and **neither plugin appears**, nor does either appear in `crates/config/src/defaults.toml`. There is no toggle left to be a no-op. The `.lua` files are still absent — that is all that remains.
+  - `BUILTINS` citation corrected to `crates/agent/src/plugins.rs:249-267`.
+- **Status**: **FEATURE GAP (plugin absent, no phantom config)** | **[LOGIC-GAP]** | ~~**MED**~~ → **LOW** (severity downgraded 2026-08-07: the misconfiguration that justified MED no longer exists)
+
+#### 4. Reference-file drift: `[plugins.grid]` *(found 2026-08-07)*
+- `crates/config/src/defaults.toml:201-202` declares `[plugins.grid] enabled = true`, but the real source of truth `default_plugins()` puts `grid` in the **disabled** list (`crates/config/src/schema.rs:194`, per commit `3c050c6`). The reference file was not updated alongside the schema — the exact desync its own header comment (`defaults.toml:9-12`) warns about.
+- Harmless at runtime (that file is never parsed) but actively misleading to a reader.
+- **Status**: **DOC DRIFT** | **[BUG]** | **LOW** (P4 hygiene)
 
 ---
 
@@ -183,8 +296,11 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
 - **Jayofelony Reference**: `pwnagotchi/mesh/` & `identity.py`
   - Utilizes Go `pwngrid-peer` daemon for RSA key generation, JWT enrollment, and 802.11 beacon vendor IE broadcasting.
 - **PWNGHOST-RS Implementation**: `crates/agent/src/mesh.rs`
-  - `build_mesh_ie()` and `update_peer()` functions exist but have **0 callers** in `crates/pwnghost-rs/src/main.rs`. Radio TX/RX path never transmits or parses mesh IEs.
-- **Status**: **LOGIC GAP (Mesh Peer Discovery Inactive)** | **[LOGIC-GAP]** | **LOW** (architectural, flagged for Workstream E decision)
+  - Still true of `MeshManager` itself: `build_mesh_ie()` and `update_peer()` have **0 callers**, and the radio TX/RX path never transmits or parses mesh IEs.
+  - **PARTIALLY STALE (corrected 2026-08-07):** a **real peer source now exists**. `crates/pwnghost-rs/src/pwngrid.rs:1-18` polls the local `pwngrid-peer` daemon and `crates/pwnghost-rs/src/main.rs:1430` calls `agent.update_peers(...)`. Peer count is **no longer structurally pinned at zero** — which is precisely what makes the unweighted Grateful override in Subsystem A-2 reachable.
+  - **UNVERIFIED:** whether `pwngrid-peer` actually runs on this board. `tools/rebase-jayofelony/build.sh:731-741` records that it **panics on startup**, and `build.sh:877` still enables `pwngrid-peer.service` for the pwnghost-rs image (the `systemctl mask` at `build.sh:763` is inside the `KEEP_PWNAGOTCHI` branch only — not a contradiction; both blocks were read). Also **UNVERIFIED**: whether `crates/agent/src/identity.rs` produces a pwngrid-compatible identity.
+  - Separately, `crates/lua/grid.lua:10` POSTs directly to `https://api.opwngrid.com/api/v1/report` — upstream's host is `opwngrid.**xyz**` (`pwnagotchi/grid.py:15`) reached via the local daemon, so this endpoint is both unauthenticated *and* on a domain upstream never uses. No `/report/ap`, so the unit never appears on the public map. `grid.lua:71` also fires on `on_epoch` + modulo rather than upstream's `on_internet_available`.
+- **Status**: **LOGIC GAP (Mesh IE path inactive; peer source exists via pwngrid daemon; grid reporting points at the wrong host)** | **[LOGIC-GAP]** | **LOW** (architectural, flagged for Workstream E decision)
 
 #### 3. Serde Struct Defaults vs Field Defaults
 - **Jayofelony Reference**: Python dictionary merging against `defaults.toml`.
@@ -209,29 +325,31 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
 | `cache` | cache.py | cache.lua | **PRESENT** | **[PARITY]** LOW | Session metadata cache; simplified but functional |
 | `example` | example.py | **N/A** | **MISSING** | **[LOGIC-GAP]** LOW | Reference plugin; not essential for production |
 | `fix_services` | fix_services.py | fix_services.lua | **PRESENT** | **[PARITY]** LOW | Remedies systemd service failures; Lua port |
-| `gpio_buttons` | gpio_buttons.py | gpio_buttons.lua | **PRESENT** | **[PARITY]** LOW | Rewired 2026-07-20 for PiSugar S button (GPIO3 interrupt) |
+| `gpio_buttons` | gpio_buttons.py (44 L) | **N/A (native)** | **NOT A PLUGIN** | **[INTENTIONAL-DIVERGENCE]** LOW | **CORRECTED 2026-08-07:** ~~`gpio_buttons.lua` PRESENT~~ — **no such file**. The capability is reimplemented natively in `crates/pwnghost-rs/src/buttons/mod.rs` + `gesture.rs`, configured via `[buttons]` (`crates/config/src/schema.rs:64-79`), and rewired 2026-07-20 for the PiSugar S button (GPIO3). Functional parity, plugin-surface divergence. |
 | `gps` | gps.py | gps.lua | **PRESENT** | **[PARITY]** LOW | GPS location logging; full Lua port |
 | `grid` | grid.py | grid.lua | **DISABLED BY DEFAULT** | **[LOGIC-GAP]** LOW | `grid.lua` plugin is **DISABLED BY DEFAULT** pending full mesh peer discovery workstream |
 | `logtail` | logtail.py | logtail.lua | **PRESENT** | **[PARITY]** LOW | Tails systemd journal; simplified but working |
 | `memtemp` | memtemp.py | memtemp.lua | **PRESENT** | **[PARITY]** LOW | CPU temp & memory reporting; full port |
 | `ohcapi` | ohcapi.py | ohcapi.lua | **PRESENT** | **[PARITY]** LOW | Submits to OnlineHashCrack API; full Lua port |
 | `pisugarx` | pisugarx.py | pisugarx.lua | **PRESENT** | **[PARITY]** LOW | Battery monitoring for PiSugar3; formula differs slightly from upstream |
-| `pwncrack` | pwncrack.py | pwncrack.lua | **PRESENT** | **[INTENTIONAL-DIVERGENCE]** LOW | Local hashcat vs remote pwncrack.org; useful feature, mislabeled (see REWORK_PLAN.md G) |
-| `pwnstore_ui` | pwnstore_ui.py | **N/A** | **MISSING** | **[LOGIC-GAP]** MED | Configured but no `.lua` implementation; WebUI toggle is silent no-op |
+| `pwncrack` | pwncrack.py (81 L) | **N/A** | **MISSING** | **[LOGIC-GAP]** LOW | **CORRECTED 2026-08-07:** ~~PRESENT — local hashcat vs remote pwncrack.org~~ — **entirely absent**. No `crates/lua/pwncrack.lua`, no `pwncrack` in `BUILTINS`, and `grep -rn pwncrack crates/ --include=*.rs` returns nothing. The only trace is a **dangling doc-comment** at `crates/lua/bt_tether.lua:35` referring to "pwncrack.lua's shell_quote" — which is what the old row was almost certainly mistaken for. |
+| `pwnstore_ui` | pwnstore_ui.py (370 L) | **N/A** | **MISSING** | **[LOGIC-GAP]** ~~MED~~ LOW | `.lua` absent. **Corrected 2026-08-07:** no longer phantom-configured — absent from `default_plugins()` and `defaults.toml`, so there is no silent no-op toggle. |
 | `session-stats` | session-stats.py | session_stats.lua | **PRESENT** | **[PARITY]** LOW | Epoch-by-epoch stats logging; full Lua port |
 | `switcher` | switcher.py | **N/A** | **MISSING** | **[LOGIC-GAP]** LOW | Mode switching (unclear upstream purpose); not ported |
 | `ups_lite` | ups_lite.py | ups_lite.lua | **PRESENT** (FIXED) | **[PARITY]** LOW | ~~MAX17040@0x36~~ → **CW2015@0x62** (fixed 2026-07-20, see REWORK_PLAN.md G) |
 | `webcfg` | webcfg.py | webcfg.lua | **PRESENT** | **[PARITY]** LOW | WebUI config editor backend; full Lua port |
-| `webgpsmap` | webgpsmap.py | **N/A** | **MISSING** | **[LOGIC-GAP]** MED | Configured but no `.lua` implementation; WebUI toggle is silent no-op |
-| `wigle` | wigle.py | wigle.lua | **PRESENT** | **[PARITY]** LOW | Submits AP data to Wigle.net; full Lua port |
+| `webgpsmap` | webgpsmap.py (404 L) + `.html` | **N/A** | **MISSING** | **[LOGIC-GAP]** ~~MED~~ LOW | `.lua` absent; would also need a `/api/plugins/webgpsmap/webhook/*` handler. **Corrected 2026-08-07:** no longer phantom-configured — no silent no-op toggle. |
+| `wigle` | wigle.py | wigle.lua | **PRESENT** | **[BUG]** HIGH | Submits AP data to Wigle.net; full Lua port. **⚠️ Privacy gap (2026-08-07):** `wigle.lua:111`'s `on_handshake` spools SSID + BSSID + a live GPS fix for **every** capture with no whitelist check. The Rust-side gate (Subsystem B-5) does not cover it — wigle bypasses the upload queue by design. **OPEN.** |
 | `wittypi` | wittypi.py | **N/A** | **MISSING** | **[LOGIC-GAP]** LOW | WittyPi board control; not ported (optional hardware) |
-| `wpa-sec` | wpa-sec.py | wpa_sec.lua | **PRESENT** (ENHANCED) | **[PARITY]** LOW | Uploads to wpa-sec.stanev.org; enhanced to upload raw `.pcapng` + download potfile |
+| `wpa-sec` | wpa-sec.py | wpa_sec.lua | **PRESENT** (ENHANCED) | **[PARITY]** LOW | Uploads to wpa-sec.stanev.org; enqueue-at-capture / drain-when-online (`wpa_sec.lua:1-17` + `crates/pwncore/src/upload_queue.rs`) — retry semantics **ahead of** upstream's `skip_until_reload` set. Whitelist gate **FIXED 2026-08-07** (Subsystem B-5). Still absent: `single_files` (`.pcap.cracked` sidecars), `show_pwd` panel readout (blocked by the missing `on_ui_setup`/`on_ui_update` hooks), `on_webhook` login form; `download_interval` is hard-coded at `wpa_sec.lua:31`. |
 
-**Counts:**
-- **PRESENT** (19/24): auto-tune, auto-update, auto-backup, bt-tether, cache, fix_services, gpio_buttons, gps, grid (partial), logtail, memtemp, ohcapi, pisugarx, pwncrack, session-stats, ups_lite, webcfg, wigle, wpa-sec
-- **PARTIAL** (1): grid (stub only, Workstream E decision pending)
-- **MISSING** (5): example, pwnstore_ui, switcher, webgpsmap, wittypi
-- **Total Coverage**: ~79% (19/24 fully, 1/24 partial)
+**Counts (corrected 2026-08-07 — verified against `BUILTINS` at `plugins.rs:249-267` *and* a file listing of `crates/lua/`, which agree at 17):**
+- **PRESENT as Lua plugins** (17/24): auto-tune, auto-update, auto-backup, bt-tether, cache, fix_services, gps, grid (stub), logtail, memtemp, ohcapi, pisugarx, session-stats, ups_lite, webcfg, wigle, wpa-sec
+- **PRESENT natively, not as a plugin** (1): `gpio_buttons` → `crates/pwnghost-rs/src/buttons/`
+- **PARTIAL** (1, counted inside the 17): grid (stub only, disabled by default; Workstream E decision pending)
+- **MISSING** (6): example, **pwncrack**, pwnstore_ui, switcher, webgpsmap, wittypi
+- **Total Coverage**: **17/24 (~71%) as plugins; 18/24 (~75%) counting the native `gpio_buttons`**
+- ~~19/24, ~79%, 5 missing~~ → the old figures double-counted `gpio_buttons.lua` and `pwncrack.lua` (neither file exists) and omitted `pwncrack` from the missing list.
 
 #### 2. Plugin Hook Dispatch Coverage
 
@@ -270,17 +388,34 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
 | `on_bcap_wifi_client_new` | 1/24 plugins | **N/A** | **MISSING** | Bettercap raw event hook (auto-tune only) |
 | `on_bcap_wifi_client_lost` | 1/24 plugins | **N/A** | **MISSING** | Bettercap raw event hook (auto-tune only) |
 | `on_bcap_sys_log` | 1/24 plugins | **N/A** | **MISSING** | Bettercap system log hook (fix_services only) |
-| `on_unfiltered_ap_list` | 2/24 plugins | **N/A** | **MISSING** | Raw AP list before filtering (cache, example) |
+| `on_unfiltered_ap_list` | 3 plugins | **N/A** | **MISSING** | Raw AP list before filtering (cache, example) |
 | `on_free_channel` | 1/24 plugins | **N/A** | **MISSING** | Channel selection hook (example only) |
 | `on_wait` | 1/24 plugins | **N/A** | **MISSING** | Sleep/wait hook (example only) |
-| `on_sleep` | (see above) | - | - | - |
 | `on_display_setup` | 1/24 plugins | **N/A** | **MISSING** | Display initialization (example only) |
+| `on_unread_inbox` | grid | **N/A** | **MISSING** | **Added 2026-08-07** — upstream fires `plugins.on('unread_inbox'` (`plugins/default/grid.py:82-91`; `ui/view.py:368` renders the indicator). This table omitted it entirely. No unread-message indicator on the panel. |
+| `on_updating` | auto-update | **N/A** | **MISSING** | **Added 2026-08-07** — upstream fires `plugins.on('updating'`. This table omitted it entirely. |
+| ~~`on_sleep` (duplicate row)~~ | — | — | — | **Removed 2026-08-07** — `on_sleep` was listed twice (once among the mood hooks, once here), inflating the wired count. |
 
-**Hook Coverage Summary:**
-- **Wired & Firing** (21/29): on_loaded, on_ready, on_epoch, on_handshake, on_association, on_deauthentication, on_channel_hop, on_internet_available, on_wifi_update, on_peer_detected, on_peer_lost, on_webhook, on_grateful, on_lonely, on_bored, on_sad, on_angry, on_excited, on_motivated, on_demotivated, on_rebooting, on_sleep (all mood hooks wired via `fire_mood_hook` in `crates/agent/src/lib.rs:203`)
-- **Not Implemented** (8): on_config_changed, on_ui_setup, on_ui_update, on_unload, on_bcap_wifi_ap_new/lost/client_new/lost, on_bcap_sys_log, on_unfiltered_ap_list, on_free_channel, on_wait, on_display_setup
+**Hook Coverage Summary** *(recounted 2026-08-07 from `docs/audit/2026-08-07-jay-parity-delta.md` §3.2):*
+- **Wired & Firing** (22): on_loaded, on_ready, on_epoch, on_handshake, on_association, on_deauthentication, on_channel_hop, on_internet_available, on_wifi_update, on_peer_detected, on_peer_lost, on_webhook (12), plus the 10 mood hooks — on_grateful, on_lonely, on_bored, on_sad, on_angry, on_excited, on_motivated, on_demotivated, on_rebooting, on_sleep — all wired via `fire_mood_hook` (`plugins.rs:655-666`, fired at `crates/agent/src/lib.rs:203`)
+- **Not Implemented** (15): on_ui_setup, on_ui_update, on_unload, on_config_changed, on_unfiltered_ap_list, on_bcap_wifi_ap_new, on_bcap_wifi_ap_lost, on_bcap_wifi_client_new, on_bcap_wifi_client_lost, on_bcap_sys_log, on_free_channel, on_wait, on_display_setup, on_unread_inbox, on_updating
 
-**Hook Dispatch Status:** `21 wired / 29 total = 72% firing coverage`
+**Hook Dispatch Status:** **`22 wired / 37 total ≈ 59% firing coverage`**
+~~`21 wired / 29 total = 72%`~~ — the old denominator omitted `on_unread_inbox` and `on_updating` and the numerator double-counted `on_sleep`.
+
+> **The `on_ui_setup` / `on_ui_update` / `on_unload` triad is the single largest
+> hook gap** (11 / 12 / 13 upstream plugins respectively). Without it **no Lua
+> plugin can draw anything on the e-ink panel** — which is why every on-screen
+> readout here (battery, temp, sync progress) is hard-wired in Rust
+> (`crates/pwnghost-rs/src/display_runner.rs`, `crates/ui/display/src/layout.rs`)
+> rather than plugin-contributed, and why a user-dropped plugin in
+> `main.custom_plugins` can never render. It is also what blocks wpa-sec's
+> `show_pwd`. *Where it belongs:* new dispatchers in `crates/agent/src/plugins.rs`
+> plus a dynamic element list in `crates/ui/display/src/layout.rs`.
+>
+> The five `on_bcap_*` hooks are **structurally blocked** by the REST-polling
+> transport (Subsystem B-1): there is no raw bettercap event stream to hang them
+> off. They need new plumbing, not just a dispatcher.
 
 ---
 
@@ -299,7 +434,7 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
 - **Plugins (Subsystem G)**: Table reflects all 24 jay plugins and their ported status. Notable findings:
   - Mood hooks: **FIXED** (`fire_mood_hook` called in `crates/agent/src/lib.rs:203`).
   - `grid.lua` is **DISABLED BY DEFAULT** pending full mesh peer discovery workstream.
-  - `pwncrack.lua` implements local hashcat, not remote pwncrack.org (useful feature, mislabeled).
+  - ~~`pwncrack.lua` implements local hashcat, not remote pwncrack.org (useful feature, mislabeled).~~ → **RETRACTED 2026-08-07: `pwncrack.lua` does not exist.** See Subsystem G-1.
   - `wpa_sec.lua` enhanced (2026-07-20) to upload `.pcapng` + download potfile (exceeds upstream).
 
 - **WebUI Auth (Subsystem F-1)**: **FIXED** (`basic_auth` middleware in `crates/ui/web/src/server.rs`).
@@ -308,13 +443,70 @@ Both implementations use exact matching anchor positions for all 8 core UI eleme
 
 ---
 
-## 5. Actionable Remediations (Priority Order from Workstream G)
+## 4b. Reconciliation with the 2026-08-07 P1 fix pass
 
-1. ~~**Fix `mon_max_blind_epochs` default**~~ **✓ DONE** (see REWORK_PLAN.md Workstream G priority #4): Updated to 50.
-2. ~~**Fix `ups_lite.lua` I2C target**~~ **✓ DONE** (see REWORK_PLAN.md Workstream G priority #3): Changed to 0x62 (CW2015).
-3. ~~**Wire WebUI Auth Middleware**~~ **✓ DONE**: Basic Auth middleware added in `crates/ui/web/src/server.rs`.
-4. ~~**Implement Recon Stale Guard**~~ **✓ DONE** (see REWORK_PLAN.md Workstream G): `Agent::is_target` wired into `find_target()`.
-5. **Add Event Silence Tags**: Append 6 missing silence tags to `crates/bettercap/src/client.rs` (cosmetic, low priority).
+Four P1 items from `docs/audit/2026-08-07-jay-parity-delta.md` §6 were implemented
+the same day on branch `fix-boot-hang-display-parity`. Implementation notes:
+`docs/audit/2026-08-07-p1-field-fixes-report.md`. **These are DONE — do not
+re-file them as open gaps.**
+
+| # | Item | Subsystem row | Landed in |
+|---|---|---|---|
+| P1-1 | wpa-sec/ohcapi **whitelist privacy gate** | B-5 | `crates/pwnghost-rs/src/main.rs:400` (`handshake_is_uploadable`), applied at `loop_arms/bettercap_poll.rs:269` |
+| P1-2 | **`bettercap.silence` actually emitted** | B-3 | `crates/pwnghost-rs/src/bettercap_ops.rs:85` (`apply_silence`), called from `main.rs:688` |
+| P1-3 | **`ap_ttl` / `sta_ttl`** added and sent | B-4 | `crates/config/src/schema.rs:526,535` + `bettercap_ops.rs:44` (`bootstrap_cmd`) |
+| P1-4 | Web **`/shutdown`** endpoint | D-2 | `crates/ui/web/src/api.rs:483`, routed `crates/ui/web/src/server.rs:89-90` |
+
+Verification recorded in that report: `cargo check --workspace` clean,
+`cargo test --workspace` all green (9 new tests), `cargo clippy --workspace
+--all-targets` zero warnings. **Not run again by this documentation pass** — the
+claim above is inherited from the implementation report, not independently
+re-verified here.
+
+**Explicitly still open** after that pass, so nothing reads as fixed-by-adjacency:
+the **wigle** whitelist leak (Subsystem G-1, `crates/lua/wigle.lua:111`), and
+`kill_on_drop(true)` on the child processes in `crates/radio/src/safe.rs`
+(nmcli/wpa_supplicant/dhclient) and `crates/agent/src/capture.rs:96-101`
+(`hcxpcapngtool`) — the SAFE-mode heal is now bounded by a 30 s timeout, but a
+timeout bounds the *await*, it does not reap the child.
+
+---
+
+## 5. Actionable Remediations (Priority Order)
+
+**Closed:**
+
+1. ~~**Fix `mon_max_blind_epochs` default**~~ **✓ DONE** (REWORK_PLAN.md Workstream G #4): Updated to 50.
+2. ~~**Fix `ups_lite.lua` I2C target**~~ **✓ DONE** (Workstream G #3): Changed to 0x62 (CW2015).
+3. ~~**Wire WebUI Auth Middleware**~~ **✓ DONE**: Basic Auth middleware in `crates/ui/web/src/server.rs`.
+4. ~~**Implement Recon Stale Guard**~~ **✓ DONE** (Workstream G): `Agent::is_target` wired into `find_target()`.
+5. ~~**Add Event Silence Tags**~~ → **superseded and ✓ DONE (2026-08-07).** The remediation as written was wrong: the tag list was never short, it was never *sent* (0/13 applied, not 7/13), and the target file was wrong — the fix belonged in the bettercap bootstrap, not `crates/bettercap/src/client.rs`. Landed as `bettercap_ops::apply_silence`.
 6. ~~**Wire Mood Hooks**~~ **✓ DONE**: `fire_mood_hook()` called in `crates/agent/src/lib.rs:203`.
-7. **Implement or Remove `pwnstore_ui`/`webgpsmap`** (see REWORK_PLAN.md Workstream G priority #6): Either create `.lua` stubs or remove from config schema.
-8. **Consider `on_config_changed` Hook**: If config hot-reload is added, fire this hook to allow plugins like cache, webcfg, wigle to react (Workstream D expansion).
+7. ~~**Add wpa-sec whitelist gate**~~ **✓ DONE (2026-08-07)** — for wpa-sec and ohcapi. **Wigle still open**, see below.
+8. ~~**Set `ap_ttl` / `sta_ttl`**~~ **✓ DONE (2026-08-07)**.
+9. ~~**Add web `/shutdown`**~~ **✓ DONE (2026-08-07)**.
+
+**Open, highest field impact first:**
+
+10. **Close the wigle whitelist leak** — `crates/lua/wigle.lua:111`. SSID + BSSID + street-level GPS for whitelisted networks still reach wigle.net. **HIGH (privacy).**
+11. **Gate the Grateful override on `bond_encounters_factor`** (Subsystem A-2) — `crates/agent/src/personality.rs:325`. One peer currently suppresses Bored/Sad/Lonely/Angry permanently, disabling most of the face as a status channel. **MED.**
+12. **Add `kill_on_drop(true)`** to the spawned children in `crates/radio/src/safe.rs` and `crates/agent/src/capture.rs:96-101` — abandoned `nmcli`/`dhclient`/`hcxpcapngtool` accumulate in the cgroup across repeated heals. **MED.**
+13. **Implement the `on_ui_setup` / `on_ui_update` / `on_unload` triad** (Subsystem G-2) — the single largest hook gap; blocks *all* plugin-contributed panel rendering. **MED.**
+14. **Add `POST /restart`** (AUTO↔MANU mode switch) to the web UI (Subsystem D-1) — mode is CLI-only today. **MED.**
+15. **Fix `crates/lua/grid.lua`** — points at `api.opwngrid.**com**` unauthenticated instead of upstream's `opwngrid.xyz` via the local daemon, and never calls `/report/ap`, so the unit never appears on the public map. **MED.**
+16. **Resync `crates/config/src/defaults.toml:201-202`** with `schema.rs:194` re `[plugins.grid] enabled`. **LOW (doc drift).**
+17. **Implement or drop `pwncrack`, `webgpsmap`, `pwnstore_ui`, `switcher`, `wittypi`**; remove the dangling `pwncrack.lua` reference at `crates/lua/bt_tether.lua:35`. **LOW.**
+18. **Delete the dead duplicate `PersonalityConfig`** at `crates/pwncore/src/lib.rs:575-620` (pre-fix defaults, inert but a loaded gun). **LOW.**
+19. **Consider `on_config_changed`**: if config hot-reload is added, fire it so cache/webcfg/wigle can react (Workstream D expansion). **LOW.**
+20. **Refresh the vendored `pwnagotchi/` tree** past `a15ae8fc` (9 commits behind) before the next parity pass — upstream is de-pluginising auto-tune/cache/bt-tether into core modules, which this repo ships as Lua plugins. **LOW today, rising.**
+
+---
+
+## 6. UNVERIFIED in this pass
+
+Recorded so nothing above is over-claimed:
+
+- Whether `crates/agent/src/identity.rs` produces a pwngrid-compatible identity.
+- Whether `pwngrid-peer` actually runs on current hardware — and therefore whether the Subsystem A-2 Grateful path is reachable in the field. `build.sh:731-741` documents it panicking on startup.
+- **Runtime** behaviour of everything in this document. The 2026-08-07 sweep behind these corrections was a **static** audit: no build, no hardware. The `cargo check`/`test`/`clippy` results cited in §4b come from the P1 implementation report and were not re-run here.
+- The pre-2026-08-07 rows not listed in the changelog at the top of this file were **not** re-verified in this pass and retain their original status — the reliability note above still applies to them.

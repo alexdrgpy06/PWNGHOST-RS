@@ -1,4 +1,25 @@
 //! Managed WiFi (SAFE mode)
+//!
+//! # Why every spawn in this file carries `kill_on_drop(true)`
+//!
+//! This is the SAFE-mode connection chain the healer drives
+//! (`HealingAction::EnterSafeMode`), and its call site in `main.rs` wraps the
+//! whole chain in a 30s `tokio::time::timeout`. A timeout only bounds the
+//! **await**: when it fires, the future is dropped, and tokio's default on
+//! drop is to *leak* the child -- it is detached and keeps running. So a
+//! `nmcli device wifi connect` wedged on a router that associates but never
+//! finishes the 4-way handshake, or a `dhclient` waiting on a DHCP server
+//! that never answers, survives the timeout as an orphan still holding
+//! `wlan0`. The healer retries on a later tick and spawns another one; on a
+//! device that heals repeatedly these accumulate in the cgroup, and the
+//! interface they are sitting on is the one the next attempt needs.
+//!
+//! `kill_on_drop(true)` makes dropping the future SIGKILL the child, so the
+//! timeout actually reaps rather than merely stops waiting. Same pattern as
+//! `pwnghost-rs/src/internet.rs`'s `ping`, for the same reason. Applied to
+//! *every* spawn here, not just the ones currently under a timeout: the flag
+//! is inert on a child that exits normally, so there is no reason to leave a
+//! future timeout with nothing to reap.
 
 use anyhow::{Context, Result};
 use tokio::process::Command;
@@ -11,6 +32,7 @@ pub async fn connect_known_wifi(ssid: &str, password: &str) -> Result<()> {
     // Use nmcli for connection
     let status = Command::new("nmcli")
         .args(["device", "wifi", "connect", ssid, "password", password])
+        .kill_on_drop(true)
         .status()
         .await
         .context("Failed to run nmcli")?;
@@ -50,6 +72,7 @@ async fn connect_wpa_supplicant(ssid: &str, password: &str) -> Result<()> {
     // Run wpa_supplicant
     let status = Command::new("wpa_supplicant")
         .args(["-B", "-i", "wlan0", "-c", config_path, "-D", "nl80211"])
+        .kill_on_drop(true)
         .status()
         .await?;
 
@@ -57,8 +80,14 @@ async fn connect_wpa_supplicant(ssid: &str, password: &str) -> Result<()> {
         anyhow::bail!("wpa_supplicant failed");
     }
 
-    // Request DHCP
-    let _ = Command::new("dhclient").args(["wlan0"]).status().await;
+    // Request DHCP. `-B` above already daemonised wpa_supplicant, so the child
+    // reaped here is the short-lived launcher, not the supplicant itself --
+    // dropping this future must not leave the *launcher* wedged either.
+    let _ = Command::new("dhclient")
+        .args(["wlan0"])
+        .kill_on_drop(true)
+        .status()
+        .await;
 
     Ok(())
 }
@@ -69,10 +98,15 @@ pub async fn disconnect_wifi() -> Result<()> {
 
     let _ = Command::new("nmcli")
         .args(["device", "disconnect", "wlan0"])
+        .kill_on_drop(true)
         .status()
         .await;
 
-    let _ = Command::new("wpa_cli").args(["disconnect"]).status().await;
+    let _ = Command::new("wpa_cli")
+        .args(["disconnect"])
+        .kill_on_drop(true)
+        .status()
+        .await;
 
     Ok(())
 }
@@ -82,6 +116,7 @@ async fn verify_connection() -> Result<bool> {
     // Try to reach a known host
     let output = Command::new("ping")
         .args(["-c", "1", "-W", "2", "8.8.8.8"])
+        .kill_on_drop(true)
         .output()
         .await?;
 
@@ -92,6 +127,7 @@ async fn verify_connection() -> Result<bool> {
 pub async fn get_wifi_status() -> Result<WifiStatus> {
     let output = Command::new("nmcli")
         .args(["-t", "-f", "ACTIVE,SSID,SIGNAL", "device", "wifi"])
+        .kill_on_drop(true)
         .output()
         .await?;
 

@@ -88,6 +88,18 @@ impl CaptureManager {
     /// or when `hcxpcapngtool` isn't installed (in which case a coarse
     /// size-based heuristic is used so the pipeline still degrades
     /// gracefully instead of fabricating a result).
+    ///
+    /// `kill_on_drop(true)` is not decoration. This runs on the 3s bettercap
+    /// poll, once per capture file whose mtime advanced, and its caller in
+    /// `main.rs` bounds the wait with `CAPTURE_PROCESS_TIMEOUT` (30s). A
+    /// timeout only bounds the *await*: tokio detaches a `Child` on drop by
+    /// default, so a `hcxpcapngtool` wedged on a malformed/truncated pcapng
+    /// (which is exactly what bettercap's still-being-appended staging files
+    /// are, most of the time it is invoked) would outlive the timeout and keep
+    /// running, with a fresh one spawned against the same file on the next
+    /// poll. On a 512 MB Zero 2W that compounds into memory pressure on the
+    /// same box the capture pipeline stages handshakes in. Mirrors
+    /// `pwnghost-rs/src/internet.rs`'s `ping`.
     async fn extract_handshake(
         &self,
         pcapng_path: &Path,
@@ -97,6 +109,7 @@ impl CaptureManager {
             .arg("-o")
             .arg(out_22000)
             .arg(pcapng_path)
+            .kill_on_drop(true)
             .output()
             .await;
 
@@ -467,6 +480,43 @@ mod tests {
         assert!(
             !capture.with_extension("22000").exists(),
             "our own partial .22000 artifact should not be left behind"
+        );
+    }
+
+    /// `hcxpcapngtool` -- and any command added here later -- must be spawned
+    /// with `kill_on_drop(true)`.
+    ///
+    /// Source-level on purpose: the flag only matters when the child outlives
+    /// the future awaiting it, which needs a genuinely wedged `hcxpcapngtool`
+    /// plus `main.rs`'s `CAPTURE_PROCESS_TIMEOUT` firing -- not something a
+    /// unit test can stage. What it can do is stop the flag from going missing
+    /// again. This path runs on the 3s bettercap poll, so a detached child
+    /// here is not a one-off: it is one leaked process per poll per capture
+    /// file, on a 512 MB board.
+    #[test]
+    fn every_spawn_in_this_file_is_reaped_on_drop() {
+        // Everything before `#[cfg(test)]`: this test's own string literals
+        // would otherwise count themselves.
+        let src = include_str!("capture.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("split always yields a first element");
+        let code_only: String = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let spawns = code_only.matches(".output()").count()
+            + code_only.matches(".status()").count()
+            + code_only.matches(".spawn()").count();
+        let reaped = code_only.matches(".kill_on_drop(true)").count();
+
+        assert!(spawns > 0, "expected at least one process spawn here");
+        assert_eq!(
+            spawns, reaped,
+            "{spawns} process spawn(s) but only {reaped} kill_on_drop(true) -- a timed-out \
+             child is detached, not reaped, and this runs on the 3s capture poll"
         );
     }
 

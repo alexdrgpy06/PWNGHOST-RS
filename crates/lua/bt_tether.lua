@@ -30,10 +30,11 @@ local function read_config_value(section, key)
   return body:match(key .. '%s*=%s*"([^"]*)"') or body:match(key .. "%s*=%s*([%d%.]+)")
 end
 
--- POSIX shell single-quote escaping, same pattern as pwncrack.lua's
--- shell_quote -- phone_mac ultimately comes from a user-edited
--- config.toml value, so it shouldn't be trusted to never contain shell
--- metacharacters just because it's "supposed to be" a MAC address.
+-- POSIX shell single-quote escaping -- phone_mac ultimately comes from a
+-- user-edited config.toml value, so it shouldn't be trusted to never
+-- contain shell metacharacters just because it's "supposed to be" a MAC
+-- address. (This comment used to point at "pwncrack.lua's shell_quote";
+-- no such plugin exists in this repo -- see docs/parity/GAP_MATRIX.md.)
 local function shell_quote(s)
   s = s or ""
   return "'" .. s:gsub("'", "'\\''") .. "'"

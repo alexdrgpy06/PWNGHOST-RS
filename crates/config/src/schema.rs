@@ -513,6 +513,27 @@ pub struct PersonalityConfig {
     #[serde(default = "default_min_rssi")]
     pub min_rssi: i16,
 
+    /// Seconds bettercap keeps an access point in its session after the last
+    /// time it was seen. Mirrors real pwnagotchi's `personality.ap_ttl`
+    /// (`pwnagotchi/defaults.toml:155`), pushed into bettercap as
+    /// `set wifi.ap.ttl` during the bootstrap (`pwnagotchi/agent.py:78`).
+    ///
+    /// This is not cosmetic bookkeeping: the agent picks targets straight out
+    /// of bettercap's AP list, so bettercap's own (longer) default keeps
+    /// already-departed APs selectable and the unit spends deauth/assoc budget
+    /// on radios that are no longer in range.
+    #[serde(default = "default_ap_ttl")]
+    pub ap_ttl: u32,
+
+    /// Seconds bettercap keeps a *client station* in its session after the
+    /// last time it was seen. Real pwnagotchi's `personality.sta_ttl`
+    /// (`pwnagotchi/defaults.toml:156`) -> `set wifi.sta.ttl`
+    /// (`pwnagotchi/agent.py:79`). Longer than `ap_ttl` upstream because a
+    /// client that goes quiet for a couple of minutes is still worth
+    /// deauthing; an AP that vanished is not.
+    #[serde(default = "default_sta_ttl")]
+    pub sta_ttl: u32,
+
     // Display
     #[serde(default)]
     pub position_x: i32,
@@ -583,6 +604,14 @@ fn default_min_rssi() -> i16 {
     // issued.
     -200
 }
+fn default_ap_ttl() -> u32 {
+    // `pwnagotchi/defaults.toml:155`
+    120
+}
+fn default_sta_ttl() -> u32 {
+    // `pwnagotchi/defaults.toml:156`
+    300
+}
 fn default_deauth() -> bool {
     true
 }
@@ -626,6 +655,8 @@ impl Default for PersonalityConfig {
             deauth: true,
             associate: true,
             min_rssi: default_min_rssi(),
+            ap_ttl: default_ap_ttl(),
+            sta_ttl: default_sta_ttl(),
             position_x: 0,
             position_y: 34,
             frame_padding: default_frame_padding(),
@@ -799,7 +830,15 @@ pub struct DisplayUiConfig {
     #[serde(default = "default_rotation")]
     pub rotation: u16,
 
-    #[serde(default = "default_display_type")]
+    /// Panel selector. Upstream pwnagotchi spells this key `ui.display.type`
+    /// (see `DisplayType::from_config_str` in `crates/ui/display/src/driver.rs`,
+    /// which handles the *value* half of the same divergence); this schema
+    /// calls it `display_type`. The `type` alias means a config copied
+    /// verbatim from upstream still selects the panel it names instead of
+    /// silently falling through to the `default_display_type` default.
+    /// Serialization keeps emitting `display_type`, so existing configs and
+    /// anything round-tripping through this struct are unaffected.
+    #[serde(default = "default_display_type", alias = "type")]
     pub display_type: String,
 
     /// Invert the panel to a black background with white text/faces, matching
@@ -1069,6 +1108,35 @@ mod tests {
         assert!(time <= p.max_recon_time);
     }
 
+    /// `ap_ttl`/`sta_ttl` exist so bettercap's own (longer) session TTLs stop
+    /// keeping departed APs selectable. Values are upstream's
+    /// (`pwnagotchi/defaults.toml:155-156`) -- pinned here because drifting
+    /// from them silently changes how much deauth budget the unit wastes.
+    #[test]
+    fn test_ttl_defaults_match_upstream() {
+        let p = PersonalityConfig::default();
+        assert_eq!(p.ap_ttl, 120);
+        assert_eq!(p.sta_ttl, 300);
+    }
+
+    /// A config predating these keys must still load, and must land on the
+    /// upstream values rather than `u32::default()` (0), which would tell
+    /// bettercap to expire every AP instantly.
+    #[test]
+    fn test_ttls_default_when_absent_from_toml() {
+        let p: PersonalityConfig = toml::from_str("deauth = true").expect("must parse");
+        assert_eq!(p.ap_ttl, 120);
+        assert_eq!(p.sta_ttl, 300);
+    }
+
+    #[test]
+    fn test_ttls_are_overridable_from_toml() {
+        let p: PersonalityConfig =
+            toml::from_str("ap_ttl = 60\nsta_ttl = 90").expect("must parse");
+        assert_eq!(p.ap_ttl, 60);
+        assert_eq!(p.sta_ttl, 90);
+    }
+
     #[test]
     fn test_default_plugins() {
         let config = PwnConfig::default();
@@ -1137,5 +1205,60 @@ mod tests {
             !c.plugins.contains_key("gpio_buttons"),
             "button handling moved into the Rust watcher; a stale plugin entry              would spawn the old detached shell loop alongside it"
         );
+    }
+
+    // --- ui.display.type / ui.display.display_type key parity -------------
+    //
+    // Upstream pwnagotchi's config.toml says `ui.display.type`; this schema
+    // named the field `display_type`. Without the serde alias an upstream
+    // config deserialized into the *default* panel with no error, so a user
+    // who asked for a v3 panel silently got a v4 driver.
+
+    #[test]
+    fn upstream_display_type_key_deserializes_the_same_as_the_native_one() {
+        let native: DisplayUiConfig =
+            toml::from_str("display_type = \"waveshare_3\"").expect("native key must parse");
+        let upstream: DisplayUiConfig =
+            toml::from_str("type = \"waveshare_3\"").expect("upstream `type` key must parse");
+
+        assert_eq!(native.display_type, "waveshare_3");
+        assert_eq!(
+            upstream.display_type, native.display_type,
+            "upstream `ui.display.type` must land in the same field as `display_type`"
+        );
+    }
+
+    #[test]
+    fn existing_display_type_key_still_works_nested_under_ui() {
+        // Full nesting, the way a real pwnghost.conf reaches this struct --
+        // guards against anyone's current config breaking.
+        let c: PwnConfig = toml::from_str(
+            r#"
+            [ui.display]
+            display_type = "waveshare_v4"
+            rotation = 90
+            "#,
+        )
+        .expect("existing key must keep parsing");
+        assert_eq!(c.ui.display.display_type, "waveshare_v4");
+        assert_eq!(c.ui.display.rotation, 90);
+    }
+
+    #[test]
+    fn upstream_display_type_key_works_nested_under_ui_too() {
+        let c: PwnConfig = toml::from_str(
+            r#"
+            [ui.display]
+            type = "waveshare_2"
+            "#,
+        )
+        .expect("upstream key must parse through the full config tree");
+        assert_eq!(c.ui.display.display_type, "waveshare_2");
+    }
+
+    #[test]
+    fn omitting_the_display_type_key_entirely_still_defaults() {
+        let d: DisplayUiConfig = toml::from_str("").expect("empty table must parse");
+        assert_eq!(d.display_type, default_display_type());
     }
 }

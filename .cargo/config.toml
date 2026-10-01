@@ -1,0 +1,63 @@
+# Workspace cross-compilation config.
+#
+# Until this file existed, every linker/CC selection lived only in ENV vars
+# inside the two builder images (`Dockerfile.builder`, and
+# `tools/rebase-jayofelony/Dockerfile.crosscompile`). That works for the
+# Docker image builds, but a plain `cargo build --target
+# aarch64-unknown-linux-gnu` run directly on a developer's machine (or the
+# `make build-aarch64` / `make build-armv7` targets, which do not go through
+# Docker at all) had no linker configured and fell back to the host's own
+# `cc` -- which fails to link foreign-architecture object files
+# ("incompatible with elf64-x86-64" / "unrecognized emulation mode").
+#
+# The values here are deliberately byte-identical to the ENV vars the two
+# Dockerfiles already set, so the Docker and non-Docker paths cannot drift.
+# Cargo gives environment variables precedence over this file, so the images
+# keep behaving exactly as they did before -- this only fills in the gap
+# where nothing was set at all.
+#
+# Deliberately NOT set here:
+#   - `rustflags` / `target-cpu`. Nothing in this repo has ever set them for
+#     the armhf targets, and adding them now would silently change the
+#     codegen of the already-validated armv6/armv7 images.
+#   - `PKG_CONFIG_PATH_*`. Those point at Debian multiarch directories
+#     (`/usr/lib/aarch64-linux-gnu/pkgconfig`) that only exist on a Debian-ish
+#     cross host; they stay in the Dockerfiles, which know their own rootfs
+#     layout. See Dockerfile.crosscompile's comment on why they must be
+#     per-triple and never one shared PKG_CONFIG_PATH.
+
+# --- Pi Zero W (BCM2835, ARMv6) ------------------------------------------
+[target.arm-unknown-linux-gnueabihf]
+linker = "arm-linux-gnueabihf-gcc"
+
+# --- Pi Zero 2W, 32-bit (BCM2710A1, ARMv7) -------------------------------
+# Debian ships one armhf cross-gcc that covers both armv6 and armv7; the
+# ARMv6/ARMv7 split is a -mcpu concern, not a separate toolchain (mirrors
+# Dockerfile.builder, which points both triples at arm-linux-gnueabihf-gcc).
+[target.armv7-unknown-linux-gnueabihf]
+linker = "arm-linux-gnueabihf-gcc"
+
+# --- Pi Zero 2W, 64-bit (aarch64 / bullseye64) ---------------------------
+# Only the Pi Zero 2W can run this; the Pi Zero W's ARM1176JZF-S is ARMv6,
+# 32-bit only, and cannot boot an aarch64 kernel at all (the same guard
+# tools/rebase-jayofelony/build.sh enforces via IS_64BIT/BOARD).
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
+
+# `cc`-crate compilers for the cross targets.
+#
+# `[target.<triple>]` has no `cc`/`cxx` keys -- cargo would silently ignore
+# them. The `cc` crate (which compiles mlua's vendored Lua 5.4, the only
+# C-compiled dependency in the workspace) reads `CC_<triple>`/`CXX_<triple>`
+# with dashes replaced by underscores, so setting them here is the exact
+# equivalent and is scoped per target triple: a host build never sees them.
+#
+# `force` is left at its default (false), so a value already present in the
+# environment -- e.g. the ENV lines in either Dockerfile -- still wins.
+[env]
+CC_arm_unknown_linux_gnueabihf = "arm-linux-gnueabihf-gcc"
+CXX_arm_unknown_linux_gnueabihf = "arm-linux-gnueabihf-g++"
+CC_armv7_unknown_linux_gnueabihf = "arm-linux-gnueabihf-gcc"
+CXX_armv7_unknown_linux_gnueabihf = "arm-linux-gnueabihf-g++"
+CC_aarch64_unknown_linux_gnu = "aarch64-linux-gnu-gcc"
+CXX_aarch64_unknown_linux_gnu = "aarch64-linux-gnu-g++"

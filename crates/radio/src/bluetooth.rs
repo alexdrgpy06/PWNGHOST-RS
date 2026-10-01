@@ -1,4 +1,11 @@
 //! Bluetooth PAN tethering management
+//!
+//! Every spawn here sets `kill_on_drop(true)`; see the module docs on
+//! [`crate::safe`] for the full rationale. The short version: dropping a
+//! `tokio::process::Child` detaches it by default, so any caller-side timeout
+//! or cancellation leaves an orphan. `bluetoothctl` in particular is an
+//! interactive REPL that can sit forever when its D-Bus peer stalls, and
+//! `dhclient` on `bnep0` blocks on a DHCP server that may never answer.
 
 use anyhow::{Context, Result};
 use tokio::process::Command;
@@ -15,6 +22,7 @@ pub async fn connect_pan(phone_mac: &str) -> Result<()> {
     // Connect PAN
     let status = Command::new("bluetoothctl")
         .args(["connect", phone_mac])
+        .kill_on_drop(true)
         .status()
         .await
         .context("Failed to run bluetoothctl")?;
@@ -41,12 +49,14 @@ pub async fn disconnect_pan() -> Result<()> {
 
     let _ = Command::new("bluetoothctl")
         .args(["disconnect"])
+        .kill_on_drop(true)
         .status()
         .await;
 
     // Bring down PAN interface
     let _ = Command::new("ip")
         .args(["link", "set", "bnep0", "down"])
+        .kill_on_drop(true)
         .status()
         .await;
 
@@ -57,6 +67,7 @@ pub async fn disconnect_pan() -> Result<()> {
 async fn trust_device(mac: &str) -> Result<()> {
     let status = Command::new("bluetoothctl")
         .args(["trust", mac])
+        .kill_on_drop(true)
         .status()
         .await?;
 
@@ -70,6 +81,7 @@ async fn trust_device(mac: &str) -> Result<()> {
 async fn pair_device(mac: &str) -> Result<()> {
     let status = Command::new("bluetoothctl")
         .args(["pair", mac])
+        .kill_on_drop(true)
         .status()
         .await?;
 
@@ -92,6 +104,7 @@ async fn connect_pan_dbus(mac: &str) -> Result<()> {
             "org.bluez.Network1.Connect",
             "string:nap",
         ])
+        .kill_on_drop(true)
         .status()
         .await?;
 
@@ -104,7 +117,11 @@ async fn connect_pan_dbus(mac: &str) -> Result<()> {
 /// Request DHCP on PAN interface
 async fn request_dhcp(iface: &str) -> Result<()> {
     // Try dhclient
-    let status = Command::new("dhclient").args([iface]).status().await;
+    let status = Command::new("dhclient")
+        .args([iface])
+        .kill_on_drop(true)
+        .status()
+        .await;
 
     if let Ok(s) = status {
         if s.success() {
@@ -115,6 +132,7 @@ async fn request_dhcp(iface: &str) -> Result<()> {
     // Try systemd-networkd
     let _ = Command::new("networkctl")
         .args(["reconfigure", iface])
+        .kill_on_drop(true)
         .status()
         .await;
 
@@ -166,6 +184,7 @@ pub async fn scan_devices(duration_secs: u64) -> Result<Vec<BluetoothDevice>> {
 
     let output = Command::new("bluetoothctl")
         .args(["--timeout", &duration_secs.to_string(), "scan", "on"])
+        .kill_on_drop(true)
         .output()
         .await
         .context("Failed to start scan")?;
@@ -189,6 +208,7 @@ pub async fn scan_devices(duration_secs: u64) -> Result<Vec<BluetoothDevice>> {
     // Stop scan
     let _ = Command::new("bluetoothctl")
         .args(["scan", "off"])
+        .kill_on_drop(true)
         .status()
         .await;
 

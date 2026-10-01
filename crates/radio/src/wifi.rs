@@ -1,4 +1,11 @@
 //! WiFi monitor mode management
+//!
+//! Every spawn here sets `kill_on_drop(true)`; see the module docs on
+//! [`crate::safe`] for the rationale. `iw dev <iface> scan` is the one that
+//! matters most in practice: it can block for tens of seconds against a busy
+//! or half-wedged driver, and it holds the netlink scan lock the whole time,
+//! so an orphaned one blocks the *next* mode transition rather than just
+//! wasting a process slot.
 
 use anyhow::{Context, Result};
 use tokio::process::Command;
@@ -12,6 +19,7 @@ pub async fn set_monitor_mode(iface: &str, enable: bool) -> Result<()> {
         // Bring down
         Command::new("ip")
             .args(["link", "set", iface, "down"])
+            .kill_on_drop(true)
             .status()
             .await
             .context("Failed to bring interface down")?;
@@ -19,6 +27,7 @@ pub async fn set_monitor_mode(iface: &str, enable: bool) -> Result<()> {
         // Set monitor mode
         Command::new("iw")
             .args(["dev", iface, "set", "type", "monitor"])
+            .kill_on_drop(true)
             .status()
             .await
             .context("Failed to set monitor mode")?;
@@ -26,6 +35,7 @@ pub async fn set_monitor_mode(iface: &str, enable: bool) -> Result<()> {
         // Bring up
         Command::new("ip")
             .args(["link", "set", iface, "up"])
+            .kill_on_drop(true)
             .status()
             .await
             .context("Failed to bring interface up")?;
@@ -36,16 +46,19 @@ pub async fn set_monitor_mode(iface: &str, enable: bool) -> Result<()> {
 
         Command::new("ip")
             .args(["link", "set", iface, "down"])
+            .kill_on_drop(true)
             .status()
             .await?;
 
         Command::new("iw")
             .args(["dev", iface, "set", "type", "managed"])
+            .kill_on_drop(true)
             .status()
             .await?;
 
         Command::new("ip")
             .args(["link", "set", iface, "up"])
+            .kill_on_drop(true)
             .status()
             .await?;
 
@@ -74,6 +87,7 @@ pub async fn set_link_state(iface: &str, up: bool) -> Result<()> {
     info!("Setting {} link {}", iface, action);
     Command::new("ip")
         .args(["link", "set", iface, action])
+        .kill_on_drop(true)
         .status()
         .await
         .with_context(|| format!("Failed to bring {iface} link {action}"))?;
@@ -93,6 +107,7 @@ pub fn monitor_interface(iface: &str) -> String {
 pub async fn is_monitor_mode(iface: &str) -> bool {
     let output = Command::new("iw")
         .args(["dev", iface, "info"])
+        .kill_on_drop(true)
         .output()
         .await;
 
@@ -109,6 +124,7 @@ pub async fn is_monitor_mode(iface: &str) -> bool {
 pub async fn scan_channels(iface: &str) -> Result<Vec<u8>> {
     let output = Command::new("iw")
         .args(["dev", iface, "scan"])
+        .kill_on_drop(true)
         .output()
         .await
         .context("Failed to scan channels")?;

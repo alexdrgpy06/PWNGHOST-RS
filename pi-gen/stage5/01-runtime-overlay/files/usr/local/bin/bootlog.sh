@@ -29,7 +29,12 @@ journalctl -u pwnghost-rs --no-pager -n 40
 echo "--- SSH ---"
 systemctl status ssh 2>/dev/null || systemctl status sshd 2>/dev/null
 echo "--- USB gadget ---"
-systemctl status usb-gadget-setup.service
+# g_ether (see /etc/modules-load.d/pwnghost-usb-gadget.conf) is what creates
+# usb0; there is no gadget setup service any more. Show the module and the
+# interface instead -- this used to run `systemctl status
+# usb-gadget-setup.service`, a unit that no longer exists.
+lsmod | grep -E '^(dwc2|g_ether|usb_f_)' || echo "no usb gadget modules loaded"
+ls -l /sys/class/net/usb0 2>/dev/null || echo "usb0 interface absent"
 systemctl status usb-net.service
 echo "--- Network ---"
 ip addr

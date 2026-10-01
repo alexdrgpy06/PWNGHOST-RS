@@ -30,6 +30,3 @@ ssd1306 = { workspace = true, optional = true }
 [features]
 default = []
 hardware = ["dep:embedded-hal", "dep:epd-waveshare", "dep:linux-embedded-hal", "dep:ssd1306"]
-
-[dev-dependencies]
-tempfile = { workspace = true }

@@ -23,10 +23,15 @@
 #
 # Usage: BOARD=pi-zero-w BASE_VERSION=2.8.9 ./build.sh
 #   BOARD: pi-zero-w or pi-zero-2w
-#   BASE_VERSION: 2.9.5.3 (default) or 2.8.9
-# Requires: an already cross-compiled artifacts/ dir from Dockerfile.builder
-#   (artifacts/arm-unknown-linux-gnueabihf/{pwnghost-rs,wlan_keepalive} and
-#   artifacts/armv7-unknown-linux-gnueabihf/{pwnghost-rs,wlan_keepalive}).
+#   BASE_VERSION: 2.8.9 (default), 2.9.5.3, or bullseye64 (64-bit, pi-zero-2w only)
+# Requires: an already cross-compiled artifacts/ dir from this directory's
+#   Dockerfile.crosscompile (NOT the repo-root Dockerfile.builder -- see
+#   README.md's glibc-baseline note), holding
+#   {pwnghost-rs,wlan_keepalive} under each of:
+#     artifacts/arm-unknown-linux-gnueabihf/    (pi-zero-w)
+#     artifacts/armv7-unknown-linux-gnueabihf/  (pi-zero-2w, 32-bit)
+#     artifacts/aarch64-unknown-linux-gnu/      (pi-zero-2w, BASE_VERSION=bullseye64)
+#   `make artifacts-rebase` from the repo root builds and extracts all three.
 # Must run inside the Docker image built from this directory's Dockerfile
 # (privileged, for loop-mount + chroot).
 
@@ -158,6 +163,28 @@ OVERLAY_DIR="${OVERLAY_DIR:-$WORK_DIR/overlay}"
 # by just putting the SD card in a PC), as opposed to OVERLAY_DIR which is the
 # rootfs overlay.
 BOOTFILES_DIR="${BOOTFILES_DIR:-$WORK_DIR/bootfiles}"
+
+# Fail fast if the artifacts for THIS target were never built.
+#
+# Step 6 below is the first thing that touches them, and by then this script
+# has already downloaded (up to ~1GB), decompressed, loop-mounted and
+# chrooted the base image -- several minutes of work thrown away for a
+# missing file that is knowable right now. This bites hardest on the
+# aarch64/bullseye64 path: an artifacts/ dir extracted before aarch64 was a
+# supported target contains only the two armhf triples, and every earlier
+# step succeeds identically for both, so the failure surfaces late and looks
+# unrelated to the real cause. Skipped for KEEP_PWNAGOTCHI=1, which never
+# installs our binaries at all.
+if [ "${KEEP_PWNAGOTCHI:-0}" != "1" ]; then
+    for required in pwnghost-rs wlan_keepalive; do
+        if [ ! -f "$ARTIFACTS_DIR/$RUST_TARGET/$required" ]; then
+            echo "build.sh: missing $ARTIFACTS_DIR/$RUST_TARGET/$required" >&2
+            echo "build.sh: BOARD='$BOARD' BASE_VERSION='$BASE_VERSION' needs the '$RUST_TARGET' artifacts." >&2
+            echo "build.sh: build them first with 'make artifacts-rebase' from the repo root (see README.md)." >&2
+            exit 1
+        fi
+    done
+fi
 
 # RAW_IMG/BOOT_MNT/ROOT_MNT below are fixed paths under WORK_DIR, not
 # scoped per board/run -- two `build.sh` invocations against the same
@@ -810,17 +837,50 @@ OVERLAY_INSTALL_ATTEMPTS=5
 for attempt in $(seq 1 "$OVERLAY_INSTALL_ATTEMPTS"); do
     if chroot "$ROOT_MNT" /bin/bash -euo pipefail -c '
 mkdir -p /etc/pwnghost/conf.d /etc/pwnghost/handshakes /var/log/pwnghost /var/tmp/pwnghost /var/lib/pwnghost /var/tmp/pwnghost/bettercap-output
-chmod +x /usr/bin/monstart /usr/bin/monstop /usr/local/bin/*.sh 2>/dev/null || true
-chmod +x /usr/local/bin/pwnghost-monstart-if-needed 2>/dev/null || true
-chmod +x /lib/systemd/system-shutdown/safe-shutdown.sh 2>/dev/null || true
-# bt-pan-connect/disconnect have no .sh extension, so the *.sh glob above
-# does not cover them -- named explicitly, matching the from-scratch pi-gen build
-# stage5/01-runtime-overlay/00-run.sh does for the same two files.
-chmod +x /usr/local/bin/bt-pan-connect /usr/local/bin/bt-pan-disconnect 2>/dev/null || true
-# update-motd.d scripts must be executable for run-parts (invoked by
-# pam_motd) to run them at all -- otherwise the stale base-image MOTD
-# this replaces would silently keep winning.
-chmod +x /etc/update-motd.d/01-motd 2>/dev/null || true
+# ABSOLUTE modes, never chmod +x. This used to be a series of `chmod +x`
+# calls, which is a local root privilege escalation on this pipeline: the
+# overlay arrives via rsync from a Windows/NTFS bind mount that carries no
+# usable Unix mode bits (see the systemd-unit comment further down for the
+# first-party evidence that this really happens), so a file can land 0666.
+# `chmod +x` then ORs in the x bits and leaves g+w/o+w alone, turning 0666
+# into 0777 -- a world-writable file that systemd, udev, run-parts and
+# bettercap all execute AS ROOT. Any local account could rewrite one and
+# choose what root runs on the next start. Setting 0755 outright clears the
+# group/other write bits in the same call, which is the whole point.
+#
+# Named explicitly rather than via /usr/local/bin/*.sh: the glob also
+# matches whatever the base image already ships in that directory, and
+# rewriting the mode of files this overlay does not own is not this
+# script/s job.
+chmod 0755 /usr/bin/monstart \
+           /usr/bin/monstop \
+           /usr/local/bin/bootlog.sh \
+           /usr/local/bin/buffer-cleaner.sh \
+           /usr/local/bin/healthbeat.sh \
+           /usr/local/bin/rsync-zram.sh \
+           /usr/local/bin/safe-shutdown.sh \
+           /usr/local/bin/wifi-country.sh \
+           /usr/local/bin/zram-setup.sh \
+           /usr/local/bin/zram-teardown.sh \
+           /usr/local/bin/pwnghost-monstart-if-needed \
+           /usr/local/bin/bt-pan-connect \
+           /usr/local/bin/bt-pan-disconnect \
+           /lib/systemd/system-shutdown/safe-shutdown.sh \
+           /etc/update-motd.d/01-motd
+# Notes on the less obvious entries above:
+#   - safe-shutdown.sh under /lib/systemd/system-shutdown/ is executed by
+#     systemd as root on EVERY shutdown, so it is the worst one to leave
+#     world-writable.
+#   - bt-pan-connect/disconnect have no .sh extension, so no *.sh glob ever
+#     covered them.
+#   - 01-motd must be executable for run-parts (invoked by pam_motd) to run
+#     it at all -- otherwise the stale base-image MOTD this replaces would
+#     silently keep winning. It runs as root on every login.
+chown root:root /usr/bin/monstart /usr/bin/monstop /usr/local/bin/*.sh \
+                /usr/local/bin/pwnghost-monstart-if-needed \
+                /usr/local/bin/bt-pan-connect /usr/local/bin/bt-pan-disconnect \
+                /lib/systemd/system-shutdown/safe-shutdown.sh \
+                /etc/update-motd.d/01-motd 2>/dev/null || true
 # The overlay is bind-mounted in from a Windows/NTFS host, whose file
 # modes do not survive the Docker Desktop bind-mount + rsync chain
 # reliably -- confirmed the hard way: systemd warned these two were
@@ -851,6 +911,65 @@ chmod 644 /etc/systemd/system/pwnghost-rs.service \
           /etc/systemd/system/healthbeat.service \
           /etc/systemd/system/healthbeat.timer \
           /etc/systemd/system/bluetooth.service.d/override.conf
+chown root:root /etc/systemd/system/pwnghost-rs.service \
+                /etc/systemd/system/bettercap.service \
+                /etc/systemd/system/wlan_keepalive.service \
+                /etc/systemd/system/wifi-country.service \
+                /etc/systemd/system/zram-log.service \
+                /etc/systemd/system/zram-data.service \
+                /etc/systemd/system/rsync-zram.service \
+                /etc/systemd/system/rsync-zram.timer \
+                /etc/systemd/system/buffer-cleaner.service \
+                /etc/systemd/system/buffer-cleaner.timer \
+                /etc/systemd/system/bootlog.service \
+                /etc/systemd/system/safe-shutdown.service \
+                /etc/systemd/system/bt-agent.service \
+                /etc/systemd/system/bt-pan@.service \
+                /etc/systemd/system/healthbeat.service \
+                /etc/systemd/system/healthbeat.timer \
+                /etc/systemd/system/bluetooth.service.d/override.conf 2>/dev/null || true
+#
+# --- Non-unit, non-script overlay files that root READS -------------------
+# These got no explicit mode at all before, so on this pipeline they inherit
+# whatever the Windows bind mount handed rsync -- potentially 0666. None of
+# them is executed directly, but each is parsed by a root process that will
+# happily execute a command out of it, so a world-writable copy is the same
+# privilege escalation as a world-writable script:
+#   - 70-wifi-powersave-off.rules is read by udevd (root) and contains two
+#     RUN+= directives -- an attacker rewriting RUN+= picks what udev runs.
+#     Note the KEEP_PWNAGOTCHI branch of this script already installs this
+#     one correctly with install -D -m 644; the default branch that actually
+#     ships did not.
+#   - network/interfaces.d/usb0 is read by ifupdown (root) and iface stanzas
+#     accept up/pre-up command hooks.
+#   - dnsmasq.d/usb0.conf is read by dnsmasq (root) and accepts dhcp-script=.
+#   - logrotate.d/pwnghost-rs: logrotate 3.18+ SKIPS group/other-writable
+#     config files outright, so a bad mode here silently stops log rotation
+#     on a device whose logs live in zram. Functional, not privesc.
+#   - /etc/pwnghost/config.toml is the daemon config pwnghost-rs reads as
+#     root; whoever controls it controls what the daemon does.
+# The parent directories matter too: a world-writable /etc/pwnghost lets an
+# attacker replace config.toml regardless of the mode on the file itself.
+chmod 0755 /etc/pwnghost /etc/pwnghost/conf.d /etc/pwnghost/custom-faces
+chmod 0644 /etc/udev/rules.d/70-wifi-powersave-off.rules \
+           /etc/network/interfaces.d/usb0 \
+           /etc/dnsmasq.d/usb0.conf \
+           /etc/logrotate.d/pwnghost-rs \
+           /etc/pwnghost/config.toml
+chmod 0644 /etc/pwnghost/custom-faces/*.png 2>/dev/null || true
+chown -R root:root /etc/pwnghost 2>/dev/null || true
+chown root:root /etc/udev/rules.d/70-wifi-powersave-off.rules \
+                /etc/network/interfaces.d/usb0 \
+                /etc/dnsmasq.d/usb0.conf \
+                /etc/logrotate.d/pwnghost-rs 2>/dev/null || true
+# Re-verify in the build log rather than trusting the chmods silently: any
+# line below whose mode is not -rw-r--r-- / -rwxr-xr-x root root is a bug.
+echo "build.sh: overlay modes after hardening:"
+ls -l /etc/systemd/system/pwnghost-rs.service /etc/systemd/system/bt-pan@.service \
+      /etc/udev/rules.d/70-wifi-powersave-off.rules /etc/network/interfaces.d/usb0 \
+      /etc/dnsmasq.d/usb0.conf /etc/logrotate.d/pwnghost-rs /etc/pwnghost/config.toml \
+      /usr/local/bin/bt-pan-connect /lib/systemd/system-shutdown/safe-shutdown.sh \
+      /etc/update-motd.d/01-motd /usr/bin/monstart 2>/dev/null || true
 # The four units above were missing from this list while every other overlay
 # unit was covered, so they kept whatever mode the Windows bind mount handed
 # rsync, and a real boot logged all four:
@@ -920,6 +1039,43 @@ systemctl enable dnsmasq.service 2>/dev/null || true
     sync "$ROOT_MNT"
     sleep 2
 done
+
+# --- Overlay permission gate ----------------------------------------------
+# Every mode bug this pipeline has had (world-writable bt-pan@.service; the
+# chmod +x calls that turned an rsynced 0666 file into 0777; the udev rule,
+# interfaces.d stanza, dnsmasq conf, logrotate conf and config.toml that got
+# no mode at all) was found only after it had already shipped, because the
+# chmod list above is hand-maintained and nothing ever checked it.
+#
+# Close that permanently: walk the overlay SOURCE tree, map each file to
+# where it landed in the image, print the resulting mode, and fail the build
+# if anything the overlay owns is group- or other-writable. Deliberately
+# scoped to the overlay's own files -- the base image ships thousands of
+# files this script does not own and must not gate the build on. Runs
+# outside the chroot so $OVERLAY_DIR is in scope.
+log "Verifying overlay file modes in the image"
+OVERLAY_MODE_VIOLATIONS=0
+while IFS= read -r src; do
+    [ -n "$src" ] || continue
+    rel="${src#"$OVERLAY_DIR"/}"
+    dst="$ROOT_MNT/$rel"
+    [ -e "$dst" ] || continue
+    mode="$(stat -c '%a' "$dst" 2>/dev/null)" || continue
+    owner="$(stat -c '%U:%G' "$dst" 2>/dev/null)" || owner="?"
+    printf '  %-4s %-11s /%s\n' "$mode" "$owner" "$rel"
+    # -perm /022 == any group-write or other-write bit set.
+    if [ -n "$(find "$dst" -maxdepth 0 -perm /022)" ]; then
+        echo "build.sh: FATAL /$rel is mode $mode -- group/other-writable, and root reads or executes it" >&2
+        OVERLAY_MODE_VIOLATIONS=$((OVERLAY_MODE_VIOLATIONS + 1))
+    fi
+done <<OVERLAY_MODE_LIST
+$(find "$OVERLAY_DIR" -type f | sort)
+OVERLAY_MODE_LIST
+if [ "$OVERLAY_MODE_VIOLATIONS" -ne 0 ]; then
+    echo "build.sh: $OVERLAY_MODE_VIOLATIONS overlay file(s) left group/other-writable -- refusing to ship a local root privilege escalation. Add the missing path to the chmod block in the overlay-install chroot step above." >&2
+    exit 1
+fi
+log "Overlay file modes OK (nothing the overlay owns is group/other-writable)"
 fi
 
 # --- 7. Unmount, fsck, shrink, recompress ---------------------------------

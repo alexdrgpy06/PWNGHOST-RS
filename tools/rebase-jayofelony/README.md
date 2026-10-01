@@ -101,9 +101,19 @@ fully gone.
 gadget setup, confirmed above), NetworkManager, kernel/dtb files. The
 entire point of this pipeline is to keep that proven hardware-enablement
 layer exactly as shipped, not re-derive it -- none of PWNGHOST-RS's own
-`usb-gadget-setup.service`/`usb0.nmconnection`/`cmdline.txt` changes from
-the from-scratch build are applied here; this base's own plain-`g_ether`
-setup is used as-is instead.
+`usb0.nmconnection`/`cmdline.txt` changes from the from-scratch build are
+applied here; this base's own plain-`g_ether` setup is used as-is instead.
+
+The from-scratch pi-gen build used to disagree with this pipeline on the
+gadget: it shipped a hand-rolled libcomposite RNDIS+ACM configfs gadget
+(`usb-gadget-setup.sh` / `usb-gadget-setup.service`) -- the exact approach
+this script's own USB-gadget comment records as **abandoned** after it, and
+a from-scratch RNDIS attempt, both enumerated as "unknown device" on the
+real test machine. Those two files have now been deleted from
+`pi-gen/stage5/01-runtime-overlay/`, and that stage requests `g_ether` via
+`/etc/modules-load.d/pwnghost-usb-gadget.conf` instead, so both pipelines
+target the same known-good gadget and nobody can flash the abandoned one by
+accident.
 
 ## Building
 
@@ -179,6 +189,30 @@ docker run --rm --privileged \
 Output: `pwnghost-rs-rebased-pi-zero-2w-2.8.9.img.xz` (32-bit bullseye) /
 `pwnghost-rs-rebased-pi-zero-2w-bullseye64.img.xz` (64-bit bullseye).
 
+The repo-root `Makefile` wraps the exact commands above, including the
+per-variant `--memory` caps, so they do not have to be copy-pasted:
+
+```bash
+make artifacts-rebase   # docker build + docker cp of all three target triples
+make image-rebase       # 32-bit  (BOARD=pi-zero-2w BASE_VERSION=2.8.9,      --memory=6g)
+make image-rebase-64    # 64-bit  (BOARD=pi-zero-2w BASE_VERSION=bullseye64, --memory=8g)
+```
+
+Both image targets depend on `artifacts-rebase`, and each still runs as a
+single container -- do not run two of them concurrently. `build.sh` now
+checks up front that `artifacts/<triple>/{pwnghost-rs,wlan_keepalive}` exist
+for the selected BOARD/BASE_VERSION and exits immediately if they do not,
+rather than discovering it after the multi-minute base-image download and
+chroot setup (the easy way to hit that: an `artifacts/` directory extracted
+before `aarch64-unknown-linux-gnu` was a build target).
+
+Note that the 64-bit image comes from **this** pipeline only. The
+from-scratch `pi-gen` build cannot produce one: `pi-gen/build.sh` sets
+`ARCH=armhf` unconditionally *after* sourcing `pi-gen/config`, so no config
+value can select an arm64 rootfs. `pi-gen/config` rejects a 64-bit board
+outright with a pointer back here instead of silently building a 32-bit
+image around a 64-bit binary.
+
 ## Reliability (no SD-card-corrupting crashes)
 
 - `build.sh` runs every chroot step under `set -euo pipefail` and aborts
@@ -210,6 +244,40 @@ Output: `pwnghost-rs-rebased-pi-zero-2w-2.8.9.img.xz` (32-bit bullseye) /
   itself is a template unit, not auto-enabled -- `bt_tether.lua` starts
   it per-device once a phone's MAC is configured, matching pi-gen's
   design.
+
+## Overlay file permissions (local root privilege escalation)
+
+Every file under `overlay/` is recorded in git as mode `100644`, and this
+pipeline rsyncs that tree in from a Windows/NTFS host through a Docker
+Desktop bind mount, which carries **no usable Unix mode bits at all**. Files
+that are not given an explicit absolute mode at build time have been
+observed landing world-writable on a real run:
+
+```
+Configuration file /etc/systemd/system/bt-pan@.service is marked world-writable
+```
+
+Everything in this overlay is read or executed **as root** -- systemd units,
+`system-shutdown/safe-shutdown.sh` (run on every shutdown), `01-motd` (run
+by `run-parts` via `pam_motd` on every login), the udev rule (whose `RUN+=`
+directives udevd executes), `interfaces.d/usb0` (ifupdown `up` hooks),
+`dnsmasq.d/usb0.conf` (`dhcp-script=`), and `config.toml` (the root
+daemon's own config). A world-writable copy of any of them lets any local
+account choose what root runs next. So:
+
+- **Never use `chmod +x` here.** It ORs in the `x` bits and leaves `g+w`/
+  `o+w` alone, turning an rsynced `0666` file into `0777`. Scripts get an
+  absolute `chmod 0755`; data files get `chmod 0644`; parent directories
+  get `0755` (a writable directory defeats a correct file mode).
+- The chmod lists in the overlay-install chroot step are hand-maintained,
+  and every mode bug so far was found only after it shipped. A **permission
+  gate** now runs right after that step: it walks `overlay/`, prints the
+  resulting mode and owner of each file as it landed in the image, and
+  **fails the build** if anything the overlay owns is group- or
+  other-writable. It is scoped to the overlay's own files on purpose -- the
+  base image ships thousands of files this script does not own. If you add
+  a file to `overlay/`, add it to the chmod list too; the gate will tell you
+  if you forget.
 
 ## Debugging a device you can't reach
 

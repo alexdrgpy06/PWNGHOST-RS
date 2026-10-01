@@ -15,14 +15,18 @@ use ui::display::Display;
 use ui::web::api::WebhookRequest;
 use ui::web::WebServer;
 
+mod bettercap_ops;
 mod bootcfg;
 mod buttons;
 mod display_runner;
 mod internet;
+mod loop_arms;
+mod loop_state;
 mod pwngrid;
 mod sysinfo;
 
-use display_runner::{animated_mood, blueducky_mode_code, render_info_screen};
+use display_runner::render_info_screen;
+use loop_state::LoopState;
 
 /// Minimal `sd_notify(3)` client.
 ///
@@ -370,6 +374,44 @@ async fn handle_button_event(
     }
 }
 
+/// Whether a captured handshake may be handed to a third-party cracking
+/// service (wpa-sec, OnlineHashCrack).
+///
+/// `main.whitelist` protects a network from being *attacked*; until now it did
+/// nothing at all about what happened to a handshake once captured. Handshakes
+/// arrive here from passive capture as well as from targeting, so a user who
+/// whitelisted their own home SSID -- precisely the person who most cared --
+/// still had that handshake enqueued and, on the next time the unit saw the
+/// internet, uploaded to a public cracking service. Upstream filters this at
+/// `pwnagotchi/plugins/default/wpa-sec.py:72` via `remove_whitelisted()`
+/// before its own queue insert; this is the same gate at the same point.
+///
+/// The matching rules deliberately mirror `Agent::is_targetable`
+/// (`crates/agent/src/lib.rs`), which is the behaviour a user's whitelist
+/// already has everywhere else: real pwnagotchi's `main.whitelist` mixes SSIDs
+/// and MAC addresses in one list, so entries are compared against the SSID as
+/// plain strings first, and entries that parse as a MAC are compared against
+/// the BSSID. It cannot simply call that method -- it is private to `Agent`
+/// and takes an `AccessPoint`, and a `Handshake` is not one.
+///
+/// A handshake with **no** SSID is still checked against the MAC entries; only
+/// a genuinely unmatched capture is uploadable. `whitelist` empty => everything
+/// is uploadable, same as before.
+fn handshake_is_uploadable(whitelist: &[String], hs: &pwncore::Handshake) -> bool {
+    if whitelist.is_empty() {
+        return true;
+    }
+    if let Some(ssid) = hs.ssid.as_deref() {
+        if whitelist.iter().any(|w| w == ssid) {
+            return false;
+        }
+    }
+    !whitelist
+        .iter()
+        .filter_map(|w| w.parse::<pwncore::MacAddr>().ok())
+        .any(|mac| mac == hs.bssid)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -594,27 +636,18 @@ async fn main() -> anyhow::Result<()> {
         &config.bettercap.username,
         &config.bettercap.password,
     );
-    // Bettercap bootstrap command (idempotent): sets the handshake output
-    // file, disables aggregation, applies the RSSI floor, and -- critically --
-    // turns recon ON. `wifi.rssi.min` mirrors real pwnagotchi's own bettercap
-    // bootstrap (`Agent._reset_wifi_settings`). Hoisted to function scope so
-    // the main poll loop can RE-ASSERT it whenever bettercap (re)connects:
-    // bettercap runs as its own `Restart=always` systemd unit, so if it starts
-    // late or restarts after this initial bootstrap window, recon would
-    // otherwise stay OFF forever and the agent would perceive zero APs for the
-    // rest of its uptime -- a silent "boots but never pwns" failure.
-    let bootstrap_cmd = format!(
-        "set wifi.handshakes.file {}; set wifi.handshakes.aggregate false; set wifi.rssi.min {}; wifi.recon on",
-        staging_dir.display(),
-        config.personality.min_rssi
-    );
+    // The one bettercap bootstrap string, built once here and replayed by every
+    // path that needs it (the reconnect self-heal and both healer arms). See
+    // `bettercap_ops::build_bootstrap_cmd` for what it sets and why -- and for
+    // what went wrong when three inline copies of it drifted apart.
+    let bootstrap_cmd = bettercap_ops::build_bootstrap_cmd(&config, &staging_dir);
     // Whether the last bettercap interaction succeeded. Seeded from the initial
     // bootstrap so the poll loop can detect an offline->online transition and
     // re-run `bootstrap_cmd` (re-enabling recon) exactly once per reconnect.
-    let mut bettercap_reachable;
+    let bettercap_reachable;
     // Latched once bettercap has answered anything at all. Gates crash
     // accounting so pre-first-contact startup noise can't drive the healer.
-    let mut bettercap_ever_reachable;
+    let bettercap_ever_reachable;
     {
         let mut last_err = None;
         for attempt in 1..=10u32 {
@@ -647,10 +680,17 @@ async fn main() -> anyhow::Result<()> {
                 e
             );
         }
+        // Only worth attempting once bettercap has actually answered --
+        // otherwise this is 13 guaranteed-failing requests on the boot path.
+        // Re-applied on every reconnect below, because a bettercap restart
+        // drops its event filters along with everything else.
+        if bettercap_reachable {
+            bettercap_ops::apply_silence(&bc, &config.bettercap.silence).await;
+        }
     }
 
     // Initialize radio manager
-    let mut radio = RadioManager::new(config.main.iface.clone());
+    let radio = RadioManager::new(config.main.iface.clone());
 
     // Initialize display if enabled. A display/hardware-wiring problem (wrong
     // SPI path, wrong GPIO chip, a pin that doesn't match the physical HAT)
@@ -925,59 +965,16 @@ async fn main() -> anyhow::Result<()> {
     // everything else the fast tick draws (stats, phrase, aps, mode,
     // friend) is cheap and side-effect-free to recompute every second.
     let mut display_interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
-    let mut latest_face: &str = agent::faces::face_for_mood(agent.current_mood());
-    // Counter driving the per-second face "looking around" animation (see
-    // `animated_face`). Real pwnagotchi's idle screen feels alive because
-    // the face alternates gaze direction roughly every second during recon;
-    // our epoch tick is far slower than 1s, so without animating here the
-    // face would sit frozen between epochs.
-    let mut display_tick: u64 = 0;
-    // Dirty-tracking snapshot for the e-ink display.  We skip
-    // `d.update(true)` when nothing semantically meaningful changed
-    // (uptime and the blinking-name cursor change every second but
-    // don't warrant a display refresh -- every partial refresh still
-    // contributes to e-ink panel wear).  A forced refresh runs every
-    // 30 ticks so the screen never looks hung if the user glances at
-    // it, even when the endpoint is in a quiet environment.
-    #[derive(Default, Clone, PartialEq)]
-    struct DisplaySnap {
-        channel: u8,
-        aps: usize,
-        mood: String,
-        phrase: String,
-        handshakes: u32,
-        total: u32,
-        level: u32,
-        xp: u32,
-        friend: Option<(String, String)>,
-        // The animated gaze face. Included so the per-second LOOK_R/LOOK_L
-        // alternation (see `animated_face`) actually marks the frame dirty and
-        // pushes a partial refresh every tick -- matching real pwnagotchi's
-        // fps=1 "alive" idle screen. Without this the gaze would animate in the
-        // rendered frame but the physical e-ink would only update every 30
-        // ticks (the forced-refresh fallback), which read as a static, ghosting
-        // panel on real hardware.
-        face: String,
-        // The mode slot text (MANU/AUTO/blueducky action code). Included so
-        // a fresh blueducky action (or its 60s expiry back to AUTO) pushes
-        // a panel refresh instead of waiting for the 30-tick forced one.
-        mode: String,
-    }
-    let mut last_display = DisplaySnap::default();
-    let mut display_force = 0u32;
-    let mut was_online = false;
-    let mut internet_trigger = internet::InternetTrigger::new();
-    let mut previous_peers: Vec<(String, String)> = Vec::new();
 
     // Main-loop liveness, pinged to systemd from a dedicated task below rather
     // than from a `select!` arm. See the `liveness` module docs for why that
     // distinction is the whole bug.
     let heartbeat = liveness::Heartbeat::new();
 
-    // Mesh peers, fetched from pwngrid on the epoch tick and cached here so the
-    // much faster display tick can render them without re-querying.
+    // Mesh peers, fetched from pwngrid on the epoch tick and cached in
+    // `LoopState` so the much faster display tick can render them without
+    // re-querying.
     let pwngrid_client = Arc::new(pwngrid::PwngridClient::default());
-    let mut latest_peers: Vec<pwncore::Peer> = Vec::new();
 
     // Periodic recovery save, throttled to `recovery_manager.save_interval()`
     // (real wall-clock time, independent of the epoch tick rate) rather than
@@ -1048,13 +1045,8 @@ async fn main() -> anyhow::Result<()> {
     // Physical button (PiSugar S). Gated by both the config section and the
     // boot-partition kill switch, so a watcher misbehaving in the field can be
     // silenced without a reflash.
-    let mut screen_state = ui::display::screens::ScreenState::new(
-        config
-            .plugins
-            .get("wpa_sec")
-            .map(|p| p.enabled)
-            .unwrap_or(false),
-    );
+    let screen_state =
+        ui::display::screens::ScreenState::new(loop_state::plugin_enabled(&config, "wpa_sec"));
 
     let mut button_rx = if boot_cfg.buttons && config.buttons.enabled {
         match buttons::spawn_watcher(&config.buttons) {
@@ -1074,6 +1066,44 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
+    // Everything the loop carries between iterations, gathered into one value.
+    // This is what makes the three big `select!` arms nameable at all -- see
+    // `loop_state`'s module docs for why twenty closed-over locals were the
+    // thing blocking every extraction (and every test). The timers above stay
+    // out of it deliberately: they belong to the `select!` dispatch, not to the
+    // arm bodies.
+    //
+    // `latest_face` is listed first because it has to be read off `agent`
+    // before `agent` is moved in; struct-literal fields evaluate in written
+    // order.
+    let mut state = LoopState {
+        latest_face: agent::faces::face_for_mood(agent.current_mood()),
+        agent,
+        config,
+        bc,
+        display,
+        web_state,
+        radio,
+        recovery_manager,
+        mesh_manager,
+        pwngrid_client,
+        screen_state,
+        bootstrap_cmd,
+        manual,
+        bettercap_reachable,
+        bettercap_ever_reachable,
+        latest_peers: Vec::new(),
+        previous_peers: Vec::new(),
+        display_tick: 0,
+        last_display: loop_state::DisplaySnap::default(),
+        display_force: 0,
+        was_online: false,
+        internet_trigger: internet::InternetTrigger::new(),
+    };
+
+    // The `select!` is now a dispatch table: mark the liveness arm, then hand
+    // `LoopState` to that arm's body. Each arm's rationale lives with its
+    // module under `loop_arms`.
     loop {
         heartbeat.beat();
         tokio::select! {
@@ -1085,920 +1115,25 @@ async fn main() -> anyhow::Result<()> {
                     None => std::future::pending().await,
                 }
             } => {
-                handle_button_event(event, &mut screen_state, &display, &agent).await;
+                handle_button_event(
+                    event,
+                    &mut state.screen_state,
+                    &state.display,
+                    &state.agent,
+                )
+                .await;
             }
             _ = bettercap_poll_interval.tick() => {
                 heartbeat.enter(liveness::Arm::BettercapPoll);
-                // Real perception: pull bettercap's live AP+client list and
-                // feed it to the agent. Previously `agent.aps` was only
-                // ever populated by tests (AngryOxide exposed no such data
-                // over its CLI/stdout interface), so targeting/mood/RL
-                // features always saw an empty world; this is the fix.
-                let bc_for_session = bc.clone();
-                // Bound the join: `wifi_session` runs in a blocking thread
-                // and ureq has its own 10s connect/read timeout, but a
-                // socket wedged at the kernel level (or a blocking-pool
-                // thread stuck behind a previous hang) can defeat that and
-                // starve this `select!` arm past the 45s systemd watchdog
-                // limit -- the watchdog tick below only fires when control
-                // returns to the top of the loop. Cap the whole join so a
-                // stuck bettercap can never take down the service.
-                const BETTERCAP_JOIN_TIMEOUT: std::time::Duration =
-                    std::time::Duration::from_secs(20);
-                let join = tokio::task::spawn_blocking(move || bc_for_session.wifi_session());
-                let polled = tokio::time::timeout(BETTERCAP_JOIN_TIMEOUT, join).await;
-                let result = match polled {
-                    Ok(join_result) => join_result.map_err(anyhow::Error::from),
-                    Err(_) => Err(anyhow::anyhow!(
-                        "bettercap wifi_session join timed out after {:?}",
-                        BETTERCAP_JOIN_TIMEOUT
-                    )),
-                };
-                match result {
-                    Ok(Ok(session)) => {
-                        // Bettercap answered: healthy heartbeat. Feeds the
-                        // Healer's 6-layer state machine (`check_healing`
-                        // below), which was otherwise permanently inert --
-                        // `report_crash`/`report_alive` were fully
-                        // implemented but never called from any real
-                        // failure path, so the crash-window never had
-                        // anything in it and `decide()` could never
-                        // escalate past `FwWatchdog`.
-                        agent.report_alive();
-                        bettercap_ever_reachable = true;
-                        // Recon self-heal: if bettercap was unreachable and has
-                        // just come back (late start, or a `Restart=always`
-                        // cycle after our initial bootstrap window), re-run the
-                        // bootstrap so recon is turned back ON. Without this a
-                        // post-bootstrap bettercap restart leaves recon OFF for
-                        // the rest of uptime and the device silently never sees
-                        // an AP again -- a prime "boots but never pwns" cause.
-                        if !bettercap_reachable {
-                            info!("bettercap reachable again -- re-asserting recon bootstrap");
-                            let bc_boot = bc.clone();
-                            let cmd = bootstrap_cmd.clone();
-                            // Same bounding rationale as the poll above: a
-                            // wedged socket must not be able to starve this
-                            // `select!` arm past the systemd watchdog limit.
-                            let join = tokio::task::spawn_blocking(move || bc_boot.run_command(&cmd));
-                            let boot_result = tokio::time::timeout(
-                                BETTERCAP_JOIN_TIMEOUT,
-                                join,
-                            )
-                            .await;
-                            match boot_result {
-                                Ok(join_result) => match join_result {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(e)) => warn!("recon re-assert failed: {}", e),
-                                    Err(je) => warn!("recon re-assert task panicked: {}", je),
-                                },
-                                Err(_) => warn!(
-                                    "recon re-assert join timed out after {:?}",
-                                    BETTERCAP_JOIN_TIMEOUT
-                                ),
-                            }
-                        }
-                        bettercap_reachable = true;
-                        let aps = session.to_pwncore();
-                        // Diagnostic bisect point (reboot-loop investigation):
-                        // the wedge signature observed in syslog is a bettercap
-                        // GET 200 then total silence until SIGABRT -- this log
-                        // marks that the poll body survived the GET and reached
-                        // the state-write, distinguishing "stuck in state
-                        // write/broadcast/plugins" from "stuck in process_new".
-                        debug!("bettercap poll ok: {} aps decoded", aps.len());
-                        if let Some(ref state_arc) = web_state {
-                            state_arc.write().await.aps = aps.clone();
-                        }
-                        let new_aps = agent.update_aps(aps);
-                        // Live activity feed: previously `WebSocketManager::
-                        // broadcast_activity` was fully implemented but never
-                        // called from anywhere, so the WebUI's "Live activity"
-                        // panel stayed on its static placeholder forever no
-                        // matter how much real capture activity happened.
-                        if let Some(ref state_arc) = web_state {
-                            let ws = state_arc.read().await.ws_manager.clone();
-                            for ap in &new_aps {
-                                ws.broadcast_activity(
-                                    "info".to_string(),
-                                    format!(
-                                        "New AP detected: {} ({})",
-                                        ap.ssid.as_deref().unwrap_or("<hidden>"),
-                                        ap.bssid
-                                    ),
-                                );
-                            }
-                        }
-
-                        let mut agent_ref = agent.build_agent_ref();
-                        agent_ref.name = config.main.name.clone();
-                        agent.plugins.on_wifi_update(&agent_ref);
-                    }
-                    Ok(Err(e)) => {
-                        warn!("bettercap wifi_session poll failed: {}", e);
-                        // Only a failure AFTER bettercap has answered at least
-                        // once is evidence of a real fault. Before first
-                        // contact it just means bettercap is still starting:
-                        // it's a separate unit whose own ExecStartPre
-                        // (`monstart`) has to bring `wlan0mon` up first, and on
-                        // a Zero 2W that routinely outlasts our bootstrap
-                        // window. Counting those as crashes made the healer
-                        // escalate roughly a minute into EVERY boot, purely
-                        // from startup ordering -- see `HealingConfig::
-                        // enable_interface_rebuild` for what that escalation
-                        // then did to the board.
-                        if bettercap_ever_reachable {
-                            agent.report_crash();
-                        } else {
-                            debug!("bettercap has not answered yet; not counting as a crash");
-                        }
-                        // Mark unreachable so the next successful poll re-runs
-                        // the bootstrap and re-enables recon (see above).
-                        bettercap_reachable = false;
-                    }
-                    Err(join_err) => {
-                        warn!("bettercap wifi_session task panicked: {}", join_err);
-                        if bettercap_ever_reachable {
-                            agent.report_crash();
-                        }
-                        bettercap_reachable = false;
-                    }
-                }
-
-                // A real per-AP handshake file may have appeared in the
-                // staging dir since the last poll: run the capture pipeline
-                // (hcxpcapngtool validation + move-to-final) and attribute
-                // the result to the real AP it extracts the BSSID for.
-                // File-appearance stays the authoritative capture signal
-                // (matches the honest, non-fabricated design this project
-                // already used for AngryOxide -- we don't need bettercap's
-                // websocket event stream for this).
-                if let Some(cm) = agent.capture_manager.clone() {
-                    // Bound the capture pipeline: `process_new` runs
-                    // `hcxpcapngtool` as a subprocess with no timeout of its
-                    // own (crates/agent/src/capture.rs::extract_handshake),
-                    // and a wedged subprocess must not be able to starve this
-                    // `select!` arm past the systemd watchdog limit -- same
-                    // bounding rationale as the bettercap join above.
-                    const CAPTURE_PROCESS_TIMEOUT: std::time::Duration =
-                        std::time::Duration::from_secs(30);
-                    let process_result = tokio::time::timeout(
-                        CAPTURE_PROCESS_TIMEOUT,
-                        cm.process_new(),
-                    )
-                    .await;
-                    match process_result {
-                        Ok(handshakes_result) => match handshakes_result {
-                            Ok(handshakes) => {
-                                for hs in handshakes {
-                                info!(
-                                    "Captured handshake: {} ({:?})",
-                                    hs.bssid, hs.handshake_type
-                                );
-                                agent.mark_handshake_captured(hs.bssid);
-                                // Feeds the on-screen/web "PWND" per-epoch
-                                // counter -- previously only ever bumped
-                                // from `Agent::handle_event`'s AngryOxide
-                                // `HandshakeFileWritten` branch, which
-                                // nothing calls now that bettercap replaces
-                                // AngryOxide (see the capture-manager scan
-                                // above), so it has to happen here instead.
-                                agent.epoch_tracker.current.track_handshake();
-
-                                if let Some(ref state_arc) = web_state {
-                                    let ws = state_arc.read().await.ws_manager.clone();
-                                    ws.broadcast_activity(
-                                        "priority".to_string(),
-                                        format!(
-                                            "Captured handshake: {} ({})",
-                                            hs.ssid.as_deref().unwrap_or("<unknown>"),
-                                            hs.bssid
-                                        ),
-                                    );
-                                }
-
-                                // Enqueue for every upload service that is
-                                // enabled, before the plugin hook runs. The
-                                // device is almost always offline at capture
-                                // time, so the upload itself cannot happen
-                                // here -- but the *record* of what is owed
-                                // must be durable regardless of whether the
-                                // plugin ran or the link was up.
-                                {
-                                    // Each service wants a DIFFERENT artifact,
-                                    // so they cannot share one enqueue call:
-                                    //
-                                    // * wpa-sec runs its own extraction
-                                    //   server-side and wants the raw
-                                    //   `.pcapng`.
-                                    // * OnlineHashCrack takes hashcat 22000
-                                    //   lines directly, so it wants the
-                                    //   already-validated `.hc22000`. Queuing
-                                    //   the pcap for it would upload a file
-                                    //   its API cannot parse.
-                                    //
-                                    // wigle is deliberately absent: it uploads
-                                    // neither file. It builds a CSV row from a
-                                    // *live gpsd fix taken at the moment of
-                                    // capture*, which no longer exists by the
-                                    // time a queue drains, so it spools its own
-                                    // rows instead (see wigle.lua).
-                                    //
-                                    // Note the plugin is named `wpa_sec`
-                                    // (underscore) but its queue file is
-                                    // `wpa-sec.tsv` (hyphen), matching the
-                                    // service's own name and the existing
-                                    // `/var/lib/pwnghost/wpa-sec/` directory.
-                                    let enabled = |plugin: &str| {
-                                        config
-                                            .plugins
-                                            .get(plugin)
-                                            .map(|p| p.enabled)
-                                            .unwrap_or(false)
-                                    };
-                                    let queue_dir = std::path::Path::new(UPLOAD_QUEUE_DIR);
-                                    for (plugin, service, artifact) in [
-                                        ("wpa_sec", "wpa-sec", hs.pcapng_path.as_str()),
-                                        ("ohcapi", "ohcapi", hs.hashcat_path.as_str()),
-                                    ] {
-                                        if !enabled(plugin) {
-                                            continue;
-                                        }
-                                        if let Err(e) = pwncore::upload_queue::enqueue_for_services(
-                                            queue_dir,
-                                            &[service],
-                                            artifact,
-                                        ) {
-                                            warn!("upload queue enqueue failed for {service}: {e}");
-                                        }
-                                    }
-                                }
-
-                                if let Err(e) = agent
-                                    .plugins
-                                    .on_handshake(
-                                        &hs.bssid.to_string(),
-                                        hs.ssid.as_deref().unwrap_or(""),
-                                        &hs.hashcat_path,
-                                        &hs.pcapng_path,
-                                    )
-                                    .await
-                                {
-                                    warn!("Plugin on_handshake hook failed: {}", e);
-                                }
-
-                                if let Some(ref state_arc) = web_state {
-                                    let ws = state_arc.read().await.ws_manager.clone();
-                                    ws.broadcast_handshake(
-                                        hs.id.to_string(),
-                                        hs.bssid.to_string(),
-                                        hs.ssid.clone(),
-                                        hs.channel.value(),
-                                        format!("{:?}", hs.handshake_type),
-                                    );
-                                }
-
-                                // Record it in the list `/api/handshakes`
-                                // serves. That field was declared on AppState
-                                // and read by `get_handshakes`, but nothing in
-                                // the entire codebase ever assigned it -- so
-                                // the endpoint returned `[]` forever and the
-                                // dashboard's handshake table was permanently
-                                // empty no matter how many captures landed.
-                                // The WebSocket broadcast above only reaches
-                                // clients connected at that instant, which is
-                                // why a page refresh appeared to "lose" them.
-                                if let Some(ref state_arc) = web_state {
-                                    state_arc.write().await.handshakes_list.push(hs);
-                                }
-                            }
-                        }
-                        Err(e) => warn!("Capture processing failed: {}", e),
-                    }
-                    Err(_elapsed) => warn!(
-                        "Capture processing timed out after {:?} (wedged hcxpcapngtool?)",
-                        CAPTURE_PROCESS_TIMEOUT
-                    ),
-                }
-            }
+                loop_arms::bettercap_poll::run(&mut state).await;
             }
             _ = interval.tick() => {
                 heartbeat.enter(liveness::Arm::Epoch);
-                let previous_mood = agent.current_mood();
-
-                // Tick agent
-                let (face, action) = agent.tick();
-
-                // Mesh: prune stale peers and feed whatever's left into the
-                // personality engine (peers affect mood - see
-                // `Personality::compute_mood`).
-                mesh_manager.cleanup_stale().await;
-                // Peers come from pwngrid, the Go mesh daemon. `MeshManager`
-                // is a complete mesh-IE codec that nothing ever feeds with
-                // real data (see src/pwngrid.rs), so on its own it reports
-                // zero peers forever -- which is exactly what the dashboard
-                // showed. A missing or stopped pwngrid degrades to "no peers"
-                // rather than an error path, so this is safe on a build where
-                // the daemon isn't installed.
-                const PWNGRID_JOIN_TIMEOUT: std::time::Duration =
-                    std::time::Duration::from_secs(5);
-                let grid = pwngrid_client.clone();
-                let fetched = tokio::time::timeout(
-                    PWNGRID_JOIN_TIMEOUT,
-                    tokio::task::spawn_blocking(move || grid.peers()),
-                )
-                .await;
-                let peers: Vec<pwncore::Peer> = match fetched {
-                    Ok(Ok(Ok(p))) => p,
-                    Ok(Ok(Err(e))) => {
-                        debug!("pwngrid peer fetch failed: {}", e);
-                        Vec::new()
-                    }
-                    Ok(Err(e)) => {
-                        warn!("pwngrid peer task panicked: {}", e);
-                        Vec::new()
-                    }
-                    Err(_) => {
-                        warn!(
-                            "pwngrid peer fetch timed out after {:?}",
-                            PWNGRID_JOIN_TIMEOUT
-                        );
-                        Vec::new()
-                    }
-                };
-                latest_peers = peers.clone();
-                agent.update_peers(peers.clone());
-
-                // Peer diff for on_peer_detected / on_peer_lost
-                let current_peers: Vec<(String, String)> = peers
-                    .iter()
-                    .map(|p| (p.mac.to_string(), p.name.clone()))
-                    .collect();
-                for peer in &peers {
-                    let mac = peer.mac.to_string();
-                    if !previous_peers.iter().any(|(m, _)| m == &mac) {
-                        agent.plugins.on_peer_detected(&mac, &peer.name, peer.channel);
-                    }
-                }
-                for (prev_mac, prev_name) in &previous_peers {
-                    if !current_peers.iter().any(|(m, _)| m == prev_mac) {
-                        agent.plugins.on_peer_lost(prev_mac, prev_name);
-                    }
-                }
-                previous_peers = current_peers;
-
-                // Run the on_epoch hook for every loaded Lua plugin, reporting
-                // the epoch that just finished (real counts, from history)
-                // rather than `epoch_tracker.current`, which `agent.tick()`
-                // already replaced with the next epoch's freshly-zeroed
-                // state above -- see `EpochTracker::last_completed`'s doc
-                // comment. Mirrors real pwnagotchi's own `epoch - 1`
-                // adjustment in `Automata.next_epoch()` for the same reason.
-                let finished_epoch = agent
-                    .epoch_tracker
-                    .last_completed()
-                    .unwrap_or(&agent.epoch_tracker.current);
-                if let Err(e) = agent
-                    .plugins
-                    .on_epoch(agent.total_epochs().saturating_sub(1), finished_epoch)
-                    .await
-                {
-                    warn!("Plugin on_epoch hook failed: {}", e);
-                }
-
-                if let Some(ref state_arc) = web_state {
-                    let errors: std::collections::HashMap<String, String> = agent
-                        .plugins
-                        .list_plugins()
-                        .into_iter()
-                        .filter_map(|name| {
-                            agent.plugins.last_error(&name).map(|e| (name, e))
-                        })
-                        .collect();
-                    let history: Vec<serde_json::Value> = agent
-                        .epoch_tracker
-                        .history()
-                        .iter()
-                        .filter_map(|e| serde_json::to_value(e).ok())
-                        .collect();
-
-                    let mut guard = state_arc.write().await;
-                    guard.plugin_errors = errors;
-                    guard.stats_history = history;
-                }
-
-                // Auto-tune closed loop: any plugin that set
-                // tune_hop_recon_time/tune_min_recon_time/tune_max_recon_time
-                // during on_epoch gets its suggestion applied now, clamped
-                // by Personality::apply_tuning. tune_requests() iterates a
-                // HashMap, so if multiple plugins request conflicting values
-                // in the same epoch, which one actually applies is arbitrary
-                // -- plugin authors should not rely on load order for
-                // precedence (see PluginManager::tune_requests's doc
-                // comment).
-                for (plugin_name, request) in agent.plugins.tune_requests() {
-                    debug!(
-                        "applying tune request from plugin '{}': {:?}",
-                        plugin_name, request
-                    );
-                    agent.personality.apply_tuning(
-                        request.hop_recon_time,
-                        request.min_recon_time,
-                        request.max_recon_time,
-                    );
-                }
-
-                // Real stats, shared by both the web dashboard below and
-                // (recomputed fresh every second) the display-refresh
-                // tick further down.
-                let stats = agent.personality.stats();
-                let mood_str = format!("{:?}", agent.current_mood());
-                let phrase = agent.current_phrase().to_string();
-                let aps_count = agent.aps_count();
-                let cpu_temp = sysinfo::read_cpu_temp();
-                let (ram_used_mb, ram_total_mb) = sysinfo::read_ram_usage_mb();
-                // Cache the face for the faster, decoupled display-refresh
-                // tick below -- `agent.tick()` (which produced it) also
-                // advances epoch state, so it can't be safely re-derived
-                // outside this slower interval the way the rest of the
-                // drawn state can.
-                latest_face = face;
-
-                // Push live state to the web UI so the dashboard isn't static.
-                if let Some(ref state_arc) = web_state {
-                    let mood_changed = previous_mood != agent.current_mood();
-
-                    {
-                        let mut state = state_arc.write().await;
-                        state.epoch = agent.total_epochs();
-                        state.uptime = agent.start.elapsed().as_secs();
-                        state.current_channel = agent.current_channel();
-                        state.mood = agent.current_mood();
-                        state.face = face.to_string();
-                        state.phrase = phrase.clone();
-                        // The CUMULATIVE total, not `handshakes_this_epoch`.
-                        // This used to be the per-epoch counter, which resets
-                        // every epoch (15s by default) -- so the dashboard's
-                        // handshake count read 0 almost all the time and
-                        // "went away on refresh" even though captures were
-                        // landing on disk. The per-epoch figure is still the
-                        // right thing for the e-ink PWND slot (that matches
-                        // pwnagotchi's own display), just not for a status API
-                        // that a browser polls at arbitrary moments.
-                        state.handshakes = stats.handshakes;
-                        state.level = stats.level;
-                        state.xp = stats.xp;
-                        state.peers = peers.clone();
-                        state.cpu_temp = cpu_temp;
-                        state.ram_used = ram_used_mb;
-                        state.ram_total = ram_total_mb;
-                    }
-
-                    let ws = state_arc.read().await.ws_manager.clone();
-                    ws.broadcast_session(
-                        agent.total_epochs(),
-                        agent.start.elapsed().as_secs(),
-                        aps_count,
-                        agent.epoch_tracker.current.handshakes_this_epoch,
-                        agent.current_channel(),
-                        mood_str.clone(),
-                        face.to_string(),
-                        phrase.clone(),
-                        stats.level,
-                        stats.xp,
-                        peers.len(),
-                    );
-
-                    if mood_changed {
-                        ws.broadcast_mood_change(mood_str, face.to_string(), phrase.clone());
-                    }
-                }
-
-                // Execute action. Phase 1: these now drive bettercap for
-                // real (`wifi.recon.channel`/`wifi.deauth`/`wifi.assoc`),
-                // replacing the AngryOxide era where all three were no-ops
-                // (AngryOxide exposed no runtime control channel at all).
-                // Commands run via `spawn_blocking` (ureq is a blocking
-                // client) so a slow/unreachable bettercap can't stall the
-                // main loop.
-                // Plugin hooks fire after the bettercap command so plugins
-                // see the side-effect as having happened.
-                let old_channel = agent.current_channel();
-                match action {
-                    agent::AgentAction::Hop(ch) => {
-                        info!("Hopping to channel {}", ch);
-                        agent.set_channel(ch);
-                        if let Err(e) = agent.plugins.on_channel_hop(old_channel, ch).await {
-                            warn!("Plugin on_channel_hop error: {}", e);
-                        }
-                        let bc = bc.clone();
-                        if let Err(e) = tokio::task::spawn_blocking(move || {
-                            bc.run_command(&format!("wifi.recon.channel {ch}"))
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
-                        {
-                            warn!("bettercap wifi.recon.channel failed: {}", e);
-                        }
-                    }
-                    agent::AgentAction::Deauth(bssid) => {
-                        let bssid_for_hook = bssid.clone();
-                        let ssid = agent.ap_ssid(&bssid_for_hook).unwrap_or("").to_string();
-                        let target_name = if !ssid.is_empty() { ssid.clone() } else { bssid_for_hook.clone() };
-                        agent.set_phrase(format!("Deauthenticating {target_name}..."));
-                        if manual {
-                            info!("[MANUAL] Would deauth {}", bssid);
-                        } else {
-                            info!("Deauthing {}", bssid);
-                            let bc = bc.clone();
-                            if let Err(e) = tokio::task::spawn_blocking(move || {
-                                bc.run_command(&format!("wifi.deauth {bssid}"))
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
-                            {
-                                warn!("bettercap wifi.deauth failed: {}", e);
-                            }
-                        }
-                        // Surface the attack in the live feed. Deauth and
-                        // associate are the agent's main visible activity, and
-                        // they only ever went to the log -- so the dashboard's
-                        // feed had almost nothing to show between handshakes.
-                        if let Some(ref state_arc) = web_state {
-                            let ws = state_arc.read().await.ws_manager.clone();
-                            ws.broadcast_activity(
-                                "info".to_string(),
-                                format!("Deauthenticating {target_name}"),
-                            );
-                        }
-                        // Fire plugin hook so plugins are aware of the intent
-                        if let Err(e) = agent
-                            .plugins
-                            .on_deauthentication(&bssid_for_hook, &ssid, "")
-                            .await
-                        {
-                            warn!("Plugin on_deauthentication error: {}", e);
-                        }
-                    }
-                    agent::AgentAction::Associate(bssid) => {
-                        let bssid_for_hook = bssid.clone();
-                        let ssid = agent.ap_ssid(&bssid_for_hook).unwrap_or("").to_string();
-                        let target_name = if !ssid.is_empty() { ssid.clone() } else { bssid_for_hook.clone() };
-                        agent.set_phrase(format!("Associating to {target_name}..."));
-                        if manual {
-                            info!("[MANUAL] Would associate with {}", bssid);
-                        } else {
-                            info!("Associating with {}", bssid);
-                            let bc = bc.clone();
-                            if let Err(e) = tokio::task::spawn_blocking(move || {
-                                bc.run_command(&format!("wifi.assoc {bssid}"))
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
-                            {
-                                warn!("bettercap wifi.assoc failed: {}", e);
-                            }
-                        }
-                        // Same rationale as the deauth feed event above.
-                        if let Some(ref state_arc) = web_state {
-                            let ws = state_arc.read().await.ws_manager.clone();
-                            ws.broadcast_activity(
-                                "info".to_string(),
-                                format!("Associating to {target_name}"),
-                            );
-                        }
-                        // Fire plugin hook.
-                        if let Err(e) = agent
-                            .plugins
-                            .on_association(&bssid_for_hook, &ssid)
-                            .await
-                        {
-                            warn!("Plugin on_association error: {}", e);
-                        }
-                    }
-                    agent::AgentAction::Sleep(secs) => {
-                        info!("Sleeping for {}s", secs);
-                        tokio::time::sleep(tokio::time::Duration::from_secs(secs)).await;
-                    }
-                    agent::AgentAction::Stay => {}
-                    agent::AgentAction::Wait => {}
-                }
-
-                // Check healing
-                let healing_action = agent.check_healing();
-                match healing_action {
-                    agent::HealingAction::RestartCapture => {
-                        // bettercap now runs as its own systemd unit rather
-                        // than a child process we spawn/restart ourselves
-                        // (see the bettercap crate's doc comment), so
-                        // "restart" here means a soft REST-driven reset of
-                        // the wifi module -- toggle recon off/on and
-                        // reapply the handshake-capture settings -- rather
-                        // than killing the bettercap process.
-                        warn!("Healer: Soft-resetting bettercap's wifi module");
-                        let bc = bc.clone();
-                        let staging = staging_dir.clone();
-                        let min_rssi = config.personality.min_rssi;
-                        let reset = tokio::task::spawn_blocking(move || {
-                            bc.run_command("wifi.recon off")?;
-                            bc.run_command(&format!(
-                                "set wifi.handshakes.file {}; set wifi.handshakes.aggregate false; set wifi.rssi.min {}; wifi.recon on",
-                                staging.display(),
-                                min_rssi
-                            ))
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
-                        if let Err(e) = reset {
-                            error!("Failed to soft-reset bettercap: {}", e);
-                        }
-                    }
-                    agent::HealingAction::RebuildInterface => {
-                        warn!("Healer: Executing SoftRecover interface rebuild");
-                        let iface = config.main.iface.clone();
-                        let bc = bc.clone();
-                        let staging = staging_dir.clone();
-                        let min_rssi = config.personality.min_rssi;
-                        tokio::spawn(async move {
-                            if let Err(e) = fw_patcher::recovery::rebuild_monitor_interface(&iface).await {
-                                error!("SoftRecover interface rebuild failed: {}", e);
-                            } else {
-                                info!("Interface rebuild complete; re-asserting bettercap bootstrap");
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    bc.run_command("wifi.recon off")?;
-                                    bc.run_command(&format!(
-                                        "set wifi.handshakes.file {}; set wifi.handshakes.aggregate false; set wifi.rssi.min {}; wifi.recon on",
-                                        staging.display(),
-                                        min_rssi
-                                    ))
-                                }).await;
-                            }
-                        });
-                    }
-                    agent::HealingAction::EnterSafeMode => {
-                        error!("Healer: Entering safe mode");
-                        let _ = radio.switch_to(radio::RadioMode::Safe, None, None, Some("fallback"), Some("fallback")).await;
-                    }
-                    agent::HealingAction::EnableUsbLifeline => {
-                        error!("Healer: Enabling USB lifeline");
-                    }
-                    agent::HealingAction::None => {}
-                }
+                loop_arms::epoch::run(&mut state).await;
             }
             _ = display_interval.tick() => {
                 heartbeat.enter(liveness::Arm::Display);
-                // Redraws every second regardless of the (much slower)
-                // agent/epoch cadence above -- matches real pwnagotchi's
-                // `ui.fps=1` e-ink convention. Only `latest_face` is
-                // cached from the epoch tick; everything else here is
-                // cheap and side-effect-free to recompute fresh, so the
-                // uptime clock and current stats visibly move every
-                // second instead of only when the (much slower) agent
-                // tick happens to fire.
-                // Advanced outside the `display` guard below: a headless unit
-                // still has to reach the connectivity check, and gating the
-                // counter on the display meant `display_tick % 30` never became
-                // true without a panel. Every other use of this counter lives
-                // inside the display branch, so hoisting it changes nothing there.
-                display_tick = display_tick.wrapping_add(1);
-
-                // Connectivity check, deliberately OUTSIDE the `display` guard:
-                // a headless unit still has to drain its upload backlog.
-                if display_tick.is_multiple_of(30) {
-                    let online = internet::check_internet().await;
-                    if online && !was_online {
-                        info!("Internet available");
-                    }
-                    was_online = online;
-                    // Fires on a cadence while online, not merely on the rising
-                    // edge. A unit that boots online and stays online used to
-                    // fire this exactly once per session, so every handshake
-                    // captured afterwards was never drained.
-                    if internet_trigger.should_fire(online, agent.start.elapsed().as_secs()) {
-                        if let Err(e) = agent.plugins.on_internet_available().await {
-                            warn!("Plugin on_internet_available error: {}", e);
-                        }
-                    }
-                }
-
-                // An untouched info screen falls back to the face, so the panel
-                // is never left parked on stale data.
-                if let Some(screen) = screen_state.poll_auto_return(agent.start.elapsed()) {
-                    info!("button: idle, screen -> {:?}", screen);
-                }
-
-                // Only redraw the face when the face is what's showing. Without
-                // this guard the next status change would silently stomp an
-                // info screen the operator is still reading.
-                if screen_state.current() != ui::display::screens::Screen::Face {
-                    continue;
-                }
-
-                if let Some(ref d) = display {
-                    // NOTE: no per-tick status "muttering" here. Re-rolling the
-                    // phrase every second forced a panel refresh every second
-                    // (the "looping too hard on looking around" the stock unit
-                    // never does at ui.fps=0). The status line changes only when
-                    // the agent sets a new phrase on a real event (mood shift,
-                    // deauth/assoc, capture) -- calm and event-driven.
-                    let uptime = display_runner::format_uptime(agent.start.elapsed().as_secs());
-                    let stats = agent.personality.stats();
-                    let phrase = agent.current_phrase().to_string();
-                    let aps_count = agent.aps_count();
-                    let mode = if manual {
-                        "MANU".to_string()
-                    } else {
-                        // AUTO slot now doubles as the "what the device just
-                        // did" sector: a fresh blueducky action (RL counter /
-                        // ERR / NONE / SND) replaces the otherwise-stale AUTO
-                        // text for 60s, then it reverts. Manual still wins.
-                        blueducky_mode_code().unwrap_or_else(|| "AUTO".to_string())
-                    };
-                    // Reuse the peer list the epoch arm already fetched from
-                    // pwngrid rather than hitting the daemon again on every
-                    // ~1s display tick: this arm redraws far more often than
-                    // peers can plausibly change, and it must stay well inside
-                    // the watchdog budget.
-                    let peers = latest_peers.clone();
-                    let friend = sysinfo::closest_peer_face_and_line(&peers);
-                    // Animate the gaze during passive recon so the idle
-                    // screen moves every second like real pwnagotchi,
-                    // instead of freezing on `latest_face` until the next
-                    // (much slower) epoch tick. Event moods (a capture,
-                    // sad/angry/bored, uploading, a friend) are shown as-is
-                    // -- they carry real meaning and shouldn't be
-                    // overridden by the scan animation. "Good mood" (happy
-                    // gaze variant) when peers are nearby or we just caught
-                    // something, mirroring real pwnagotchi's
-                    // `in_good_mood` gate in its `wait()` loop.
-let good_mood = !peers.is_empty()
-                         || agent.epoch_tracker.current.handshakes_this_epoch > 0;
-                     let face = display_runner::animated_face(
-                         agent.current_mood(),
-                         latest_face,
-                         display_tick,
-                         good_mood,
-                     );
-                    // Image-face mode (custom-faces mod, e.g. pwnachu): the
-                    // per-mood PNG to draw instead of the text face, keyed off
-                    // the same animated (gaze-alternating) mood so the PNG eyes
-                    // move in lockstep with the text path.
-                    let face_image: Option<&'static str> = if config.ui.faces.png {
-                        Some(
-                            animated_mood(agent.current_mood(), display_tick, good_mood)
-                                .face_image_name(),
-                        )
-                    } else {
-                        None
-                    };
-                    // System-info block shown in the right column under the
-                    // voice text in image-face mode (like a memtemp/system
-                    // plugin's own UI element): CPU load, memory use, temp.
-                    // Newline-separated -> one short line each. Channel and
-                    // pwned count are deliberately omitted: they already show in
-                    // the top bar (CH) and bottom bar (PWND). Only built when
-                    // image faces are on.
-                    let info_line: Option<String> = if config.ui.faces.png {
-                        let mut lines: Vec<String> = Vec::new();
-                        if let Some(load) = sysinfo::read_loadavg1() {
-                            lines.push(format!("CPU {load:.2}"));
-                        }
-                        if let Some(mem) = sysinfo::read_mem_percent() {
-                            lines.push(format!("MEM {mem:.0}%"));
-                        }
-                        if let Some(t) = sysinfo::read_cpu_temp_c() {
-                            lines.push(format!("TMP {t:.0}C"));
-                        }
-                        if lines.is_empty() {
-                            None
-                        } else {
-                            // One compact row (drawn beside the XP bar in the
-                            // bottom band); layout flattens any newlines too.
-                            Some(lines.join("  "))
-                        }
-                    } else {
-                        None
-                    };
-                    // Blinking name cursor, matching real pwnagotchi's
-                    // `_refresh_handler` trailing block that toggles at fps
-                    // -- a small always-moving element so the screen never
-                    // looks hung even when nothing else changed this second.
-                    let name = if display_tick.is_multiple_of(2) {
-                        config.main.name.to_string()
-                    } else {
-                        format!("{}\u{2588}", config.main.name)
-                    };
-                    // Dirty-track the semantically meaningful state so we
-                    // can skip the physical e-ink update when nothing
-                    // actually changed (partial refreshes still contribute
-                    // to panel wear over time).  Uptime and the blinking
-                    // cursor are excluded: they change every tick but
-                    // don't warrant a panel refresh.  A forced refresh
-                    // every 30 ticks prevents a truly static screen from
-                    // looking locked-up.
-                    let snap = DisplaySnap {
-                        channel: agent.current_channel(),
-                        aps: aps_count,
-                        mood: format!("{:?}", agent.current_mood()),
-                        phrase: phrase.clone(),
-                        handshakes: agent.epoch_tracker.current.handshakes_this_epoch,
-                        total: stats.handshakes,
-                        level: stats.level,
-                        xp: stats.xp,
-                        friend: friend
-                            .as_ref()
-                            .map(|(f, l)| (f.clone(), l.clone())),
-                        face: face.to_string(),
-                        mode: mode.clone(),
-                    };
-                    let dirty = snap != last_display || display_force >= 30;
-                    if dirty {
-                        last_display = snap;
-                        display_force = 0;
-                    } else {
-                        display_force += 1;
-                    }
-                    // Both display calls below are wrapped in a timeout.
-                    // epd-waveshare's wait_until_idle (the real SPI/GPIO
-                    // BUSY-line poll under `draw_pwnagotchi_frame`/`update`)
-                    // is an unbounded busy-loop with no cap of its own -- a
-                    // stuck BUSY line (loose HAT connector, dead panel)
-                    // would otherwise hang this entire `select!` arm
-                    // forever, which stalls the whole main loop (radio,
-                    // capture, healer, watchdog notify, everything else in
-                    // this `select!`), not just the display. 5s is well
-                    // above any real draw+refresh latency on this hardware
-                    // but short enough that a genuine hang is caught almost
-                    // immediately rather than silently freezing the agent.
-                    const DISPLAY_OP_TIMEOUT: std::time::Duration =
-                        std::time::Duration::from_secs(5);
-                    let draw_result = tokio::time::timeout(
-                        DISPLAY_OP_TIMEOUT,
-                        d.draw_pwnagotchi_frame(
-                            agent.current_channel(),
-                            aps_count,
-                            &uptime,
-                            &name,
-                            &phrase,
-                            face,
-                            face_image,
-                            agent.epoch_tracker.current.handshakes_this_epoch,
-                            stats.handshakes,
-                            stats.level,
-                            stats.xp,
-                            &mode,
-                            friend
-                                .as_ref()
-                                .map(|(face, line)| (face.as_str(), line.as_str())),
-                            info_line.as_deref(),
-                        ),
-                    )
-                    .await;
-                    match draw_result {
-                        Err(_) => warn!(
-                            "Display draw timed out after {:?} (possible stuck BUSY line)",
-                            DISPLAY_OP_TIMEOUT
-                        ),
-                        Ok(Err(e)) => warn!("Display draw failed: {}", e),
-                        Ok(Ok(())) => {
-                            // Always publish the freshly-drawn frame to the
-                            // web UI live view regardless of dirty status --
-                            // the browser cache is cheap even when we skip
-                            // the physical e-ink update.
-                            if let Some(ref state_arc) = web_state {
-                                // `frame_png` must not be able to wedge this
-                                // arm either -- like `draw`/`update` below, it
-                                // touches the same framebuffer mutex the
-                                // (bounded) draw path holds, so a stuck panel
-                                // lock must not stall the whole loop including
-                                // the watchdog tick.
-                                match tokio::time::timeout(DISPLAY_OP_TIMEOUT, d.frame_png()).await {
-                                    Ok(Ok(png)) => {
-                                        state_arc.write().await.frame_png = png;
-                                    }
-                                    Ok(Err(e)) => warn!("Display frame_png failed: {}", e),
-                                    Err(_) => warn!(
-                                        "Display frame_png timed out after {:?} (possible stuck BUSY line)",
-                                        DISPLAY_OP_TIMEOUT
-                                    ),
-                                }
-                            }
-                            // Only push to the physical e-ink panel when
-                            // the semantically meaningful state changed or
-                            // the periodic force timer elapsed.
-                            if dirty {
-                                match tokio::time::timeout(DISPLAY_OP_TIMEOUT, d.update(true)).await {
-                                    Err(_) => warn!(
-                                        "Display update timed out after {:?} (possible stuck BUSY line)",
-                                        DISPLAY_OP_TIMEOUT
-                                    ),
-                                    Ok(Err(e)) => warn!("Display update failed: {}", e),
-                                    Ok(Ok(())) => {}
-                                }
-                            }
-                        }
-                    }
-                }
+                loop_arms::display_tick::run(&mut state).await;
             }
             // NOTE: there is deliberately no watchdog arm here any more. Pinging
             // systemd from inside this `select!` conflated "the loop is alive"
@@ -2007,15 +1142,12 @@ let good_mood = !peers.is_empty()
             // as a hang. The ping now comes from its own task.
             _ = recovery_save_interval.tick() => {
                 heartbeat.enter(liveness::Arm::RecoverySave);
-                recovery_manager.update_from_agent(&agent);
-                if let Err(e) = recovery_manager.save().await {
-                    warn!("Failed to save recovery state: {}", e);
-                }
+                state.save_recovery(false).await;
             }
             r = webhook_rx.recv() => {
                 heartbeat.enter(liveness::Arm::Webhook);
                 let Some(req) = r else { break; };
-                let (status, response) = agent.plugins.on_webhook(
+                let (status, response) = state.agent.plugins.on_webhook(
                     &req.plugin_name,
                     &req.path,
                     &req.method,
@@ -2032,13 +1164,13 @@ let good_mood = !peers.is_empty()
 
     // Shutdown
     info!("Shutting down...");
-    agent.stop();
+    state.agent.stop();
     // bettercap is a separate systemd unit we don't own the lifecycle of
     // (unlike AngryOxide, which was our own child process) -- best-effort
     // tell it to stop reconning rather than leaving the radio hopping with
     // no agent attached; non-fatal if bettercap is already unreachable.
     {
-        let bc = bc.clone();
+        let bc = state.bc.clone();
         if let Err(e) = tokio::task::spawn_blocking(move || bc.run_command("wifi.recon off"))
             .await
             .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
@@ -2049,12 +1181,9 @@ let good_mood = !peers.is_empty()
 
     // Final recovery save so a clean shutdown never loses progress made
     // since the last periodic save.
-    recovery_manager.update_from_agent(&agent);
-    if let Err(e) = recovery_manager.save().await {
-        warn!("Failed to save recovery state on shutdown: {}", e);
-    }
+    state.save_recovery(true).await;
 
-    if let Some(d) = display {
+    if let Some(d) = state.display {
         if let Err(e) = d.show_shutdown().await {
             warn!("Display show_shutdown failed: {}", e);
         }
@@ -2092,5 +1221,91 @@ mod button_action_tests {
         );
         // Nor may a stray tap power the unit off mid-session.
         assert_ne!(action_for(ButtonEvent::SingleTap), ButtonAction::Shutdown);
+    }
+}
+
+/// Regression tests for the whitelist gate on third-party uploads. The bug
+/// these lock down is not hypothetical: every capture was enqueued
+/// unconditionally, so whitelisting your own SSID stopped the unit attacking
+/// it while still shipping a passively-captured handshake for it to
+/// wpa-sec.stanev.org.
+#[cfg(test)]
+mod upload_whitelist_tests {
+    use super::*;
+    use pwncore::{Channel, Handshake, MacAddr};
+
+    fn hs(ssid: Option<&str>, bssid: &str) -> Handshake {
+        let mut h = Handshake::new(
+            bssid.parse::<MacAddr>().expect("test BSSID must parse"),
+            Channel::new(6).unwrap(),
+        );
+        h.ssid = ssid.map(str::to_string);
+        h
+    }
+
+    #[test]
+    fn empty_whitelist_uploads_everything() {
+        assert!(handshake_is_uploadable(
+            &[],
+            &hs(Some("SomeCafe"), "aa:bb:cc:dd:ee:ff")
+        ));
+    }
+
+    #[test]
+    fn whitelisted_ssid_is_not_uploaded() {
+        let wl = vec!["MyHomeNetwork".to_string()];
+        assert!(!handshake_is_uploadable(
+            &wl,
+            &hs(Some("MyHomeNetwork"), "aa:bb:cc:dd:ee:ff")
+        ));
+    }
+
+    #[test]
+    fn whitelisted_bssid_is_not_uploaded_even_without_an_ssid() {
+        // A hidden/unnamed AP still has to be protected -- the MAC is the only
+        // thing the user could have whitelisted it by.
+        let wl = vec!["aa:bb:cc:dd:ee:ff".to_string()];
+        assert!(!handshake_is_uploadable(&wl, &hs(None, "aa:bb:cc:dd:ee:ff")));
+    }
+
+    #[test]
+    fn mixed_ssid_and_mac_whitelist_protects_both_kinds_of_entry() {
+        // Real pwnagotchi's `main.whitelist` mixes the two in one list, so a
+        // MAC entry must not stop the SSID entries being honoured.
+        let wl = vec![
+            "MyHomeNetwork".to_string(),
+            "aa:bb:cc:dd:ee:ff".to_string(),
+        ];
+        assert!(!handshake_is_uploadable(
+            &wl,
+            &hs(Some("MyHomeNetwork"), "11:22:33:44:55:66")
+        ));
+        assert!(!handshake_is_uploadable(
+            &wl,
+            &hs(Some("Unrelated"), "aa:bb:cc:dd:ee:ff")
+        ));
+    }
+
+    #[test]
+    fn non_whitelisted_network_still_uploads_when_a_whitelist_is_set() {
+        // The whitelist protects only what it lists -- it must not degrade into
+        // an allow-list that silently stops every upload.
+        let wl = vec![
+            "MyHomeNetwork".to_string(),
+            "aa:bb:cc:dd:ee:ff".to_string(),
+        ];
+        assert!(handshake_is_uploadable(
+            &wl,
+            &hs(Some("SomeCafe"), "11:22:33:44:55:66")
+        ));
+    }
+
+    #[test]
+    fn ssid_match_is_exact_not_substring() {
+        let wl = vec!["Home".to_string()];
+        assert!(handshake_is_uploadable(
+            &wl,
+            &hs(Some("Home Guest"), "11:22:33:44:55:66")
+        ));
     }
 }

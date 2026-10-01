@@ -18,7 +18,8 @@ use crate::api::{
     get_blueducky, get_config, get_cracked, get_handshakes, get_loot_export_csv,
     get_loot_export_zip, get_peers, get_plugins, get_session, get_stats_history, get_status,
     get_ui_frame, get_wpa_sec_cracked, plugin_webhook, reboot_system, scan_blueducky_targets,
-    toggle_plugin, trigger_blueducky, update_config, update_plugin_options, AppState,
+    shutdown_system, toggle_plugin, trigger_blueducky, update_config, update_plugin_options,
+    AppState,
 };
 
 /// Directory to serve `/static` from. Resolved relative to the running
@@ -79,6 +80,14 @@ pub fn create_router(state: Arc<RwLock<AppState>>) -> Router {
         .route("/api/blueducky", get(get_blueducky).post(trigger_blueducky))
         .route("/api/blueducky/scan", get(scan_blueducky_targets))
         .route("/api/reboot", post(reboot_system))
+        // Clean power-off. Real pwnagotchi exposes `/shutdown`
+        // (`pwnagotchi/ui/web/handler.py`); the equivalent was missing here, so
+        // the only clean triggers on a headless unit were the physical
+        // long-press and SSH. `/shutdown` is accepted alongside the
+        // `/api/`-prefixed spelling so an upstream-shaped client (or a
+        // bookmark) hits the same handler.
+        .route("/api/shutdown", post(shutdown_system))
+        .route("/shutdown", post(shutdown_system))
         // Live e-ink frame as PNG, polled ~1s by the dashboard -- the same
         // "live view" real pwnagotchi serves at `/ui`.
         .route("/ui", get(get_ui_frame))

@@ -2,15 +2,21 @@
 Description=pwnghost-rs USB gadget fallback static IP + DHCP for tethered SSH
 Documentation=man:nmcli(1)
 # Fallback only: NetworkManager (via usb0.nmconnection) is the primary path
-# for bringing usb0 up, once usb-gadget-setup.service has built the RNDIS
-# function via configfs. NetworkManager.service is itself WantedBy=
-# multi-user.target (not sysinit.target), so this unit targets
-# multi-user.target too -- putting it on sysinit.target (as an earlier
-# revision did, back when this was the *only* mechanism) would order it
-# before NetworkManager even starts, defeating the "detect whether NM
+# for bringing usb0 up, once the g_ether kernel module has created the
+# interface (see /etc/modules-load.d/pwnghost-usb-gadget.conf, which is why
+# systemd-modules-load.service is in After= below). NetworkManager.service
+# is itself WantedBy=multi-user.target (not sysinit.target), so this unit
+# targets multi-user.target too -- putting it on sysinit.target (as an
+# earlier revision did, back when this was the *only* mechanism) would order
+# it before NetworkManager even starts, defeating the "detect whether NM
 # already succeeded" check in usb-net-setup.sh.
-After=usb-gadget-setup.service sys-subsystem-net-devices-usb0.device systemd-modules-load.service NetworkManager.service
-Requires=usb-gadget-setup.service
+#
+# This used to carry Requires=usb-gadget-setup.service, pointing at a
+# hand-rolled libcomposite configfs gadget that enumerated as "unknown
+# device" on real hardware and has been deleted. A Requires= on a
+# now-nonexistent unit would fail this service outright, so the dependency
+# is gone along with it; g_ether needs no setup service.
+After=sys-subsystem-net-devices-usb0.device systemd-modules-load.service NetworkManager.service
 Wants=sys-subsystem-net-devices-usb0.device
 
 [Service]

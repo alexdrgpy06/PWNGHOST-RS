@@ -460,6 +460,36 @@ pub async fn reboot_system() -> Json<serde_json::Value> {
     }
 }
 
+/// Powers the device off via `systemctl poweroff` -- the clean counterpart to
+/// [`reboot_system`], and the same command the physical long-press binds to
+/// (`ButtonAction::Shutdown` in `main.rs`).
+///
+/// This exists because until now a headless unit had exactly two clean
+/// power-off routes: hold the physical button, or SSH in. Neither is available
+/// to someone who is already looking at the dashboard over the USB/BT link,
+/// which meant the realistic way to end a session in the field was pulling
+/// power -- the one thing this image is built to avoid. Log and data live on
+/// zram mounts, and `safe-shutdown.sh` (installed as a systemd
+/// system-shutdown hook, plus `safe-shutdown.service`) is what rsyncs them to
+/// the SD card before the kernel goes down. Cutting power skips that hook
+/// entirely and loses whatever had not been flushed by the periodic rsync
+/// timer.
+///
+/// Same indirection rationale as `reboot_system`: `systemctl` asks PID 1 over
+/// D-Bus rather than calling `reboot(2)` here, which the unit's
+/// CapabilityBoundingSet (no `CAP_SYS_BOOT`) would refuse.
+///
+/// Route is behind the same HTTP Basic auth as `/api/reboot`.
+pub async fn shutdown_system() -> Json<serde_json::Value> {
+    match tokio::process::Command::new("systemctl")
+        .arg("poweroff")
+        .spawn()
+    {
+        Ok(_) => Json(serde_json::json!({"status": "ok", "message": "shutting down"})),
+        Err(e) => Json(serde_json::json!({"status": "error", "message": e.to_string()})),
+    }
+}
+
 /// Blueducky state file (written by `pwnghost-rs blueducky inject`).
 const BLUEDUCKY_STATE_PATH: &str = "/var/lib/pwnghost/blueducky.json";
 

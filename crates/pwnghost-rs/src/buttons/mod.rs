@@ -9,8 +9,11 @@
 pub mod gesture;
 mod gpio_rppal;
 
-// Only what this module's own API needs. `Edge` and `GestureMachine` are
-// reachable as `buttons::gesture::{Edge, GestureMachine}` for the watcher.
+// Only what this module's own API needs. `Edge` and `GestureMachine` stay
+// unexported and are reached as `gesture::{Edge, GestureMachine}` by
+// `gpio_rppal`'s `linux-gpio` branch -- the sole non-test caller, and one that
+// a default host build never compiles. Confirm with
+// `cargo check -p pwnghost-rs --features linux-gpio` before calling them dead.
 pub use gesture::{Gesture, GestureConfig};
 
 use anyhow::Result;

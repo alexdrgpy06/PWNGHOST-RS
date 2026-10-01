@@ -8,6 +8,10 @@ FROM debian:bookworm-slim
 # "Unable to locate package" for every ":armhf" package (confirmed by a real
 # CI failure).
 RUN dpkg --add-architecture armhf
+# Same reasoning for arm64: without registering it, every ":arm64" package
+# below is "Unable to locate package". Needed for the 64-bit Pi Zero 2W
+# (aarch64 / bullseye64) target added alongside the two armhf ones.
+RUN dpkg --add-architecture arm64
 
 # Install pi-gen dependencies. This list is meant to satisfy
 # pi-gen/scripts/dependencies_check against pi-gen/depends -- it was hand-
@@ -78,12 +82,26 @@ RUN apt-get update && apt-get install -y \
     libssl-dev:armhf \
     libudev-dev:armhf \
     libsqlite3-dev:armhf \
+    # aarch64 cross toolchain + arm64 dev libs (64-bit Pi Zero 2W target).
+    # gcc-aarch64-linux-gnu is the linker; g++ is needed because the `cc`
+    # crate resolves CXX_aarch64_unknown_linux_gnu below. mlua's vendored
+    # Lua 5.4 is the only C-compiled dependency in the workspace
+    # (docs/audit/2026-08-07-build-dual-arch.md), and it builds cleanly once
+    # this toolchain exists. The :arm64 runtime -dev libs mirror the :armhf
+    # list one-for-one so the two target sets cannot drift.
+    gcc-aarch64-linux-gnu \
+    g++-aarch64-linux-gnu \
+    libc6-dev:arm64 \
+    libstdc++-12-dev:arm64 \
+    libssl-dev:arm64 \
+    libudev-dev:arm64 \
+    libsqlite3-dev:arm64 \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Rust for cross-compilation
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable \
     && . "$HOME/.cargo/env" \
-    && rustup target add arm-unknown-linux-gnueabihf armv7-unknown-linux-gnueabihf
+    && rustup target add arm-unknown-linux-gnueabihf armv7-unknown-linux-gnueabihf aarch64-unknown-linux-gnu
 
 # Set up cross-compilation environment
 ENV CARGO_HOME=/root/.cargo
@@ -100,7 +118,23 @@ ENV CC_arm_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc
 ENV CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc
 ENV CXX_arm_unknown_linux_gnueabihf=arm-linux-gnueabihf-g++
 ENV CXX_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-g++
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+ENV CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+ENV CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+# Left in place, unchanged, as the armhf fallback -- the two 32-bit targets
+# have always resolved pkg-config through this and nothing about them
+# changes here.
 ENV PKG_CONFIG_PATH=/usr/lib/arm-linux-gnueabihf/pkgconfig
+# ...but a single shared PKG_CONFIG_PATH cannot serve both architectures:
+# armhf and arm64 .pc files live under different multiarch triplets on this
+# same rootfs, and one shared path silently cross-contaminates (an aarch64
+# build picking up armhf libssl's .pc). The pkg-config crate consults
+# `PKG_CONFIG_PATH_<triple-with-underscores>` before the plain variable, so
+# these per-triple overrides are exact. Same reasoning as the matching block
+# in tools/rebase-jayofelony/Dockerfile.crosscompile.
+ENV PKG_CONFIG_PATH_arm_unknown_linux_gnueabihf=/usr/lib/arm-linux-gnueabihf/pkgconfig
+ENV PKG_CONFIG_PATH_armv7_unknown_linux_gnueabihf=/usr/lib/arm-linux-gnueabihf/pkgconfig
+ENV PKG_CONFIG_PATH_aarch64_unknown_linux_gnu=/usr/lib/aarch64-linux-gnu/pkgconfig
 # rustc's thin-LTO codegen (crates/../Cargo.toml [profile.release]) merges
 # codegen units at link time -- left at cargo's default (one job per
 # visible CPU), this spiked peak RSS enough to crash the host machine on a
@@ -127,12 +161,15 @@ RUN . "$HOME/.cargo/env" && \
     cargo build --release --target arm-unknown-linux-gnueabihf --workspace \
         --features pwnghost-rs/hardware --features pwnghost-rs/linux-gpio && \
     cargo build --release --target armv7-unknown-linux-gnueabihf --workspace \
+        --features pwnghost-rs/hardware --features pwnghost-rs/linux-gpio && \
+    cargo build --release --target aarch64-unknown-linux-gnu --workspace \
         --features pwnghost-rs/hardware --features pwnghost-rs/linux-gpio
 
 # Copy built binaries to a known location for pi-gen stages
-RUN mkdir -p /workspace/artifacts/arm-unknown-linux-gnueabihf /workspace/artifacts/armv7-unknown-linux-gnueabihf && \
+RUN mkdir -p /workspace/artifacts/arm-unknown-linux-gnueabihf /workspace/artifacts/armv7-unknown-linux-gnueabihf /workspace/artifacts/aarch64-unknown-linux-gnu && \
     cp /workspace/target/arm-unknown-linux-gnueabihf/release/pwnghost-rs /workspace/artifacts/arm-unknown-linux-gnueabihf/ && \
-    cp /workspace/target/armv7-unknown-linux-gnueabihf/release/pwnghost-rs /workspace/artifacts/armv7-unknown-linux-gnueabihf/
+    cp /workspace/target/armv7-unknown-linux-gnueabihf/release/pwnghost-rs /workspace/artifacts/armv7-unknown-linux-gnueabihf/ && \
+    cp /workspace/target/aarch64-unknown-linux-gnu/release/pwnghost-rs /workspace/artifacts/aarch64-unknown-linux-gnu/
 
 # Cross-compile the vendored wlan_keepalive C daemon (crates/fw-patcher/vendor/
 # wlan_keepalive.c - a real BCM43436B0 SDIO-bus keepalive, ported verbatim
@@ -153,7 +190,15 @@ RUN arm-linux-gnueabihf-gcc -O2 -marm -mcpu=arm1176jzf-s -mfpu=vfp -mfloat-abi=h
       /workspace/crates/fw-patcher/vendor/wlan_keepalive.c && \
     arm-linux-gnueabihf-gcc -O2 -marm -mcpu=cortex-a53 -mfpu=neon-vfpv4 -mfloat-abi=hard \
       -o /workspace/artifacts/armv7-unknown-linux-gnueabihf/wlan_keepalive \
+      /workspace/crates/fw-patcher/vendor/wlan_keepalive.c && \
+    aarch64-linux-gnu-gcc -O2 -march=armv8-a \
+      -o /workspace/artifacts/aarch64-unknown-linux-gnu/wlan_keepalive \
       /workspace/crates/fw-patcher/vendor/wlan_keepalive.c
+# The aarch64 invocation drops every armhf-specific flag on purpose: -marm /
+# -mfpu / -mfloat-abi are 32-bit ARM options that aarch64 gcc rejects
+# outright, and AArch64 has no soft-float ABI to select in the first place
+# (FP/SIMD is architectural). -march=armv8-a is the Cortex-A53 baseline the
+# Pi Zero 2W's BCM2710A1 implements.
 
 # Build the SD card image.
 #

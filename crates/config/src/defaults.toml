@@ -73,6 +73,14 @@ max_misses_for_recon = 5
 deauth = true
 associate = true
 min_rssi = -200
+# How long bettercap keeps an AP / a client station in its session after the
+# last frame from it. Pushed into bettercap as `set wifi.ap.ttl` /
+# `set wifi.sta.ttl` during the bootstrap, exactly as real pwnagotchi does
+# (`pwnagotchi/agent.py:78-79`, `pwnagotchi/defaults.toml:155-156`).
+# bettercap's own defaults are longer, which leaves APs that already left in
+# the target list and burns deauth/assoc budget on radios out of range.
+ap_ttl = 120
+sta_ttl = 300
 position_x = 0
 position_y = 34
 frame_padding = true

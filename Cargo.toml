@@ -23,7 +23,6 @@ tokio = { version = "1.0", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
-thiserror = "1.0"
 clap = { version = "4.0", features = ["derive", "env"] }
 figment = { version = "0.10", features = ["toml", "env"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -46,13 +45,9 @@ epd-waveshare = "0.6"
 linux-embedded-hal = { version = "0.4", default-features = false, features = ["spi", "gpio_cdev", "i2c"] }
 ndarray = "0.16"
 safetensors = "0.5"
-zbus = "4.0"
-zbus_xmlgen = "4.0"
-dbus = "0.9"
 libc = "0.2"
 rand = "0.8"
 mac-addr = { version = "0.3", features = ["serde"] }
-proptest = "1.0"
 tempfile = "3.0"
 hex = "0.4"
 base64 = "0.21"
