@@ -6,6 +6,7 @@
 //! per the Bluetooth HID profile:
 //!   * HID **Control**   PSM 0x0011 -- opened first; establishes the session.
 //!   * HID **Interrupt** PSM 0x0013 -- carries the input reports.
+//!
 //! Keyboard reports are written to the interrupt channel; both sockets are kept
 //! open for the duration (closing control tears the session down). A previous
 //! version connected a single channel to PSM 0x11 and wrote reports there,

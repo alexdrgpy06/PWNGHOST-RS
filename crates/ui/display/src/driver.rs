@@ -375,6 +375,11 @@ pub struct DisplayDriver {
 /// still happen. See docs/parity/STABILITY_SPEC.md D2.
 const FULL_REFRESH_EVERY: u32 = 0;
 
+/// Whether the periodic full refresh is due. `every == 0` disables it.
+fn periodic_full_due(every: u32, partials_since_full: u32) -> bool {
+    every > 0 && partials_since_full >= every
+}
+
 impl DisplayDriver {
     pub fn new(config: &DisplayConfig) -> Result<Self> {
         let bytes = packed_frame_bytes(config.width, config.height);
@@ -441,8 +446,7 @@ impl DisplayDriver {
         //    refresh a true differential broke refresh on real hardware, so we
         //    use a periodic full refresh instead.
         self.partials_since_full = self.partials_since_full.saturating_add(1);
-        let periodic_full =
-            FULL_REFRESH_EVERY > 0 && self.partials_since_full >= FULL_REFRESH_EVERY;
+        let periodic_full = periodic_full_due(FULL_REFRESH_EVERY, self.partials_since_full);
         let force_full = !partial || !self.has_refreshed_once || periodic_full;
         let effective_partial = partial && !force_full;
         self.has_refreshed_once = true;
@@ -552,6 +556,19 @@ impl DisplayDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn periodic_full_refresh_is_disabled_at_zero() {
+        assert!(!periodic_full_due(0, 0));
+        assert!(!periodic_full_due(0, u32::MAX));
+    }
+
+    #[test]
+    fn periodic_full_refresh_fires_at_threshold() {
+        assert!(!periodic_full_due(30, 29));
+        assert!(periodic_full_due(30, 30));
+        assert!(periodic_full_due(30, 31));
+    }
 
     #[test]
     fn test_display_config_default() {

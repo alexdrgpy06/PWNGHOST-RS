@@ -504,7 +504,7 @@ fn read_mem_percent() -> Option<f32> {
 /// file read per ~1s display tick, same cost class as the readers above.
 fn blueducky_mode_code() -> Option<String> {
     const FRESH_SECS: u64 = 60;
-    let store = blueducky::state::StateStore::new(&blueducky::default_state_path());
+    let store = blueducky::state::StateStore::new(blueducky::default_state_path());
     let st: blueducky::state::BlueduckyState = store.load().ok()??;
     let last = st.last_attempt_unix?;
     let now = std::time::SystemTime::now()
@@ -1750,7 +1750,7 @@ async fn main() -> anyhow::Result<()> {
                     display_tick = display_tick.wrapping_add(1);
 
                     // Internet connectivity check every 30 ticks
-                    if display_tick % 30 == 0 {
+                    if display_tick.is_multiple_of(30) {
                         let online = check_internet().await;
                         if online && !was_online {
                             info!("Internet available");
