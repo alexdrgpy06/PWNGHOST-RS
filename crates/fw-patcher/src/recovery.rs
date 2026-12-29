@@ -220,9 +220,20 @@ mod tests {
         assert!(!tracker.can_rebuild());
     }
 
+    // The stub only exists off Linux; on Linux the real rebuild runs.
+    #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn test_rebuild_stub_runs_without_error_off_device() {
         let result = rebuild_monitor_interface("wlan0mon").await;
         assert!(result.is_ok());
+    }
+
+    // A host without the Pi's radio must get an error, never a false success.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_rebuild_reports_failure_without_the_interface() {
+        let iface = "pwnghost-absent0";
+        assert!(!is_interface_present(iface));
+        assert!(rebuild_monitor_interface(iface).await.is_err());
     }
 }
